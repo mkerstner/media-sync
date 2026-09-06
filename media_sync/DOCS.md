@@ -256,6 +256,20 @@ bandwidth, and the things that help are the ones that reduce or overlap them:
   it will not risk decoding, a folder that vanished, an answer it did not
   expect - falls back to comparing that branch in full.
 
+  That setting is about the server. The Home Assistant side is narrowed too,
+  and needs no setting: one walk of the local folder finds everything whose
+  time has moved since the last sync, and the folders those sit in are added
+  to the comparison. Deleting a file moves the folder holding it, deleting a
+  folder moves its parent, and editing a file moves the file - taking the
+  folder in each case covers all three.
+
+  The two answers are added together, so a run compares what moved on the
+  server *and* what moved here. If either side cannot give an answer the whole
+  pair is compared, which is what would have happened anyway. The local side
+  gives up when something was added or removed directly in the pair root, or
+  when more than two hundred folders have moved - past that the filter costs
+  more than the comparison it saves.
+
 - **Parallel WebDAV requests**, under Advanced, decides how many of those
   round trips happen at once. It defaults to 16.
 

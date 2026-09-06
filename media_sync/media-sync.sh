@@ -1281,6 +1281,87 @@ local_changed() {   # $1 = stamp file, $2 = local path
   return 0
 }
 
+# Most changed folders worth naming. Past this the filter stops being cheaper
+# than the comparison it saves, so the whole pair is compared instead.
+MAX_NARROW_DIRS="${MAX_NARROW_DIRS:-200}"
+
+# Include rules covering the folders that changed on this side.
+#
+# The server-side descent cannot see these - a deletion here moves nothing
+# there - and until now that meant comparing the whole pair whenever anything
+# here had moved, which on a large share is the slowest thing the app does.
+#
+# One walk gives every path whose time moved. What matters is the folder each
+# one sits in: deleting a file moves the folder holding it, deleting a folder
+# moves its parent, and changing a file in place moves only the file. Taking
+# the folder in all three cases covers all three.
+#
+# Prints nothing and returns non-zero when it cannot narrow usefully. The
+# caller then compares the whole pair, which is what it would have done anyway.
+local_filter() {   # $1 = stamp file, $2 = local path
+  [ -f "$1" ] || return 1
+  [ -d "$2" ] || return 1
+
+  _lfd="/tmp/media-sync.lfd.$$"
+  _lff="/tmp/media-sync.lff.$$"
+  _lfa="/tmp/media-sync.lfa.$$"
+  if ! find "$2" -newer "$1" -type d -print > "$_lfd" 2>/dev/null; then
+    rm -f "$_lfd" "$_lff"; return 1
+  fi
+  if ! find "$2" -newer "$1" -type f -print > "$_lff" 2>/dev/null; then
+    rm -f "$_lfd" "$_lff"; return 1
+  fi
+  { cat "$_lfd"; sed 's|/[^/]*$||' "$_lff"; } | sort -u > "$_lfa"
+  rm -f "$_lfd" "$_lff"
+
+  _lfout="$(awk -v base="${2%/}" -v cap="$MAX_NARROW_DIRS" '
+    BEGIN { BS = sprintf("%c", 92); n = 0 }
+    # A name is a literal here, not a pattern, so the characters a filter
+    # reads as wildcards are escaped by code point.
+    function esc(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (index("*?[]" BS, c) > 0) out = out BS
+        out = out c
+      }
+      return out
+    }
+    # The pair root itself moving means something was added or removed
+    # directly in it. A top-level folder that has gone leaves nothing to name,
+    # so that case gives up and the whole pair is compared.
+    $0 == base { root = 1; next }
+    substr($0, 1, length(base) + 1) != base "/" { next }
+    {
+      rel = substr($0, length(base) + 2)
+      if (rel == "" || (rel in seen)) next
+      seen[rel] = 1
+      order[++n] = rel
+    }
+    END {
+      if (root || n == 0 || n > cap) exit 1
+      print "+ /*"
+      for (i = 1; i <= n; i++) {
+        e = esc(order[i])
+        print "+ /" e "/"
+        print "+ /" e "/**"
+        # Everything on the way to it has to stay traversable.
+        m = split(order[i], seg, "/")
+        acc = ""
+        for (j = 1; j < m; j++) {
+          if (seg[j] == "") continue
+          acc = acc seg[j] "/"
+          print "+ /" esc(acc)
+        }
+      }
+    }
+  ' "$_lfa")" || { rm -f "$_lfa"; return 1; }
+  rm -f "$_lfa"
+
+  [ -n "$_lfout" ] || return 1
+  printf '%s\n' "$_lfout" | sort -u
+}
+
 pair_stamp() {   # $1 = pair label
   printf '%s/.pair3-%s' "$STATE_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
 }
@@ -1743,18 +1824,30 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   # Something changed. Work out how much of the tree that actually covers, so
   # the comparison is limited to it rather than to everything.
   #
-  # The descent follows folders whose tag moved on the *server*. A change made
-  # on this side moves nothing there, so narrowing by it would leave out the
-  # very folder that changed here - and the scan reads the same filter, so
-  # files deleted on this side were never even looked for. When this side has
-  # moved, the pair is compared in full.
+  # Both sides have to be accounted for. The server-side descent follows
+  # folders whose tag moved there, and a change made here moves nothing there,
+  # so narrowing by that alone would leave out the very folder that changed on
+  # this side. The two answers are added together, and if either side cannot
+  # give one the pair is compared in full.
+  _narrow=""
   if local_changed "$(pair_stamp "$name")" "$lpath"; then
-    log "[$name] this side has changed - comparing the whole pair"
-  elif _narrow="$(changed_filter "$name" "$rpath")" && [ -n "$_narrow" ]; then
+    if _lf="$(local_filter "$(pair_stamp "$name")" "$lpath")" && [ -n "$_lf" ] \
+       && _rf="$(changed_filter "$name" "$rpath")" && [ -n "$_rf" ]; then
+      _narrow="$(printf '%s\n%s\n' "$_rf" "$_lf" | sort -u)"
+      _here="$(printf '%s\n' "$_lf" | grep -c -- '/[*][*]$' || true)"
+      _there="$(printf '%s\n' "$_rf" | grep -c -- '/[*][*]$' || true)"
+      log "[$name] $_here folder(s) changed here and $_there on the server - comparing only those"
+    else
+      log "[$name] this side has changed too widely to narrow - comparing the whole pair"
+    fi
+  elif _rf="$(changed_filter "$name" "$rpath")" && [ -n "$_rf" ]; then
+    _narrow="$_rf"
+    _there="$(printf '%s\n' "$_rf" | grep -c -- '/[*][*]$' || true)"
+    log "[$name] $_there folder(s) changed on the server and nothing here - comparing only those"
+  fi
+  if [ -n "$_narrow" ]; then
     printf '%s\n' "$_narrow" >> "$FILTER_FILE"
     printf -- '- **\n' >> "$FILTER_FILE"
-    _folders="$(printf '%s\n' "$_narrow" | grep -c -- '/[*][*]$' || true)"
-    log "[$name] $_folders folder(s) changed on the server and nothing here - comparing only those"
   fi
 
   # Every scan runs before any transfer, so that what one direction is about

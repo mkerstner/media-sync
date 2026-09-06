@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.3.7
+
+2.3.5 fixed local deletions going unreported, but did it bluntly: anything
+changing on the Home Assistant side meant comparing the whole pair, which on a
+large share is the slowest thing the app does.
+
+- **The Home Assistant side is now narrowed too.** One walk of the local folder
+  finds everything whose time has moved since the last sync, and the folders
+  those sit in are compared. Deleting a file moves the folder holding it,
+  deleting a folder moves its parent, and editing a file moves the file -
+  taking the folder in each case covers all three.
+- **The two answers are added together**, so a run compares what moved on the
+  server and what moved here. Neither side can hide a change from the other,
+  which was the fault 2.3.5 fixed, and neither drags in the whole pair to do
+  it.
+- It gives up and compares everything when something was added or removed
+  directly in the pair root - a top-level folder that has gone leaves nothing
+  to name - or when more than two hundred folders have moved, past which the
+  filter costs more than the comparison it saves.
+- The log says what it found on each side: `4 folder(s) changed here and 1 on
+  the server - comparing only those`.
+
+Needs no new setting. **How deep to look for changes** still applies to the
+server side, where each level costs a request; the local walk is free by
+comparison and always exact.
+
 ## 2.3.6
 
 - Wording only. The full comparison was described as the way to catch changes
