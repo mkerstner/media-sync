@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.4.0
+
+The state file now carries what a run moved, so an automation can report it.
+
+- **Both transports are counted.** The tally only ever understood rsync, so a
+  WebDAV run never reported what it had transferred at all. rclone says the
+  same things in words at info level - `Copied (new)`, `Copied (replaced
+  existing)`, `Updated modification time`, `Deleted` - and those are read now.
+- **The per-file lines are always asked for and no longer always shown.** They
+  are what the count is made of, so both transports are told to produce them
+  whatever the log setting; below **Files** verbosity they are counted and
+  dropped rather than printed. The log reads exactly as it did.
+- **`changes` in the state file**, one entry per folder pair and direction,
+  carrying new, updated, deleted, timestamp-only, metadata, new folders and
+  failed, plus a handful of example paths. Counts are exact; the examples are
+  capped, the same compromise the deletion groups make.
+- Items that could not be transferred are recorded too, so a summary can say
+  what did not go as well as what did.
+
+Read it with the **Get changes summary** action in the integration, from 1.7.0.
+
 ## 2.3.7
 
 2.3.5 fixed local deletions going unreported, but did it bluntly: anything

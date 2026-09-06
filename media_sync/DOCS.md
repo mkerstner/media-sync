@@ -638,6 +638,17 @@ from `/config/media_sync/state.json`.
 Anything that would have been deleted is also written out in readable form to
 `/config/media_sync/deletions.txt`.
 
+The state file also carries what the run moved: for each folder pair and
+direction, how many files were new, updated, deleted, re-sent for their
+timestamps alone, or could not be transferred, with a handful of example paths.
+Counts are exact, examples are capped. The integration reads it with the
+**Get changes summary** action, which is worth pairing with a scheduled email.
+
+Both transports are counted. Until 2.4.0 only rsync was understood, so a run
+over WebDAV never said what it had transferred. The lines those counts are made
+of are now always asked for and shown only at **Files** verbosity or above, so
+the log itself is unchanged.
+
 ## Running it from a terminal
 
 The app keeps a runnable copy of the sync script at

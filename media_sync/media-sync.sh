@@ -172,6 +172,9 @@ MAX_GROUPS="${MAX_GROUPS:-40}"
 LOCK_DIR="${LOCK_DIR:-/tmp/media-sync.lock}"
 FILTER_FILE="/tmp/media-sync.filter.$$"
 PENDING_FILE="/tmp/media-sync.pending.$$"
+# What a run moved: "label<tab>verb<tab>path" per item, so the summary can be
+# reported afterwards instead of only appearing in the log as it goes by.
+CHANGES_FILE="/tmp/media-sync.changes.$$"
 # Folders the delete scan could not read. A folder that cannot be listed looks
 # exactly like an empty one, so everything inside it appears to be missing.
 # The scan runs inside a command substitution and so cannot pass a variable
@@ -263,6 +266,70 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # No backslash appears in the awk below on purpose: it travels through several
 # quoting layers, so the field separator and the JSON escapes are built by
 # code point instead.
+# What the run moved, one object per folder pair and direction, for the state
+# file. Counts are exact; the examples are a handful, the same compromise the
+# deletion groups make - a run can move tens of thousands of files and the
+# state file is re-read every few seconds.
+changes_json() {
+  [ -s "$CHANGES_FILE" ] || return 0
+  awk -v EX=5 '
+    BEGIN {
+      FS = sprintf("%c", 9); BS = sprintf("%c", 92); QT = sprintf("%c", 34)
+    }
+    function esc(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == BS || c == QT) out = out BS c
+        else out = out c
+      }
+      return out
+    }
+    function q(s) { return QT esc(s) QT }
+
+    {
+      lab = $1; verb = $2; path = $3
+      if (!(lab in seenlab)) { seenlab[lab] = 1; order[++nl] = lab }
+      n[lab, verb]++
+      if (ex[lab] < EX && path != "") { ex[lab]++; sample[lab, ex[lab]] = path }
+    }
+
+    END {
+      out = ""
+      for (i = 1; i <= nl; i++) {
+        lab = order[i]
+        # The label is "<pair> <direction>"; the direction is the last word.
+        d = ""
+        p = lab
+        k = split(lab, w, " ")
+        if (k > 1 && (w[k] == "push" || w[k] == "pull")) {
+          d = w[k]
+          p = substr(lab, 1, length(lab) - length(d) - 1)
+        }
+        o = "{" q("label") ":" q(lab) \
+            "," q("pair") ":" q(p) \
+            "," q("direction") ":" q(d) \
+            "," q("new") ":" (n[lab, "new"] + 0) \
+            "," q("updated") ":" (n[lab, "updated"] + 0) \
+            "," q("deleted") ":" (n[lab, "deleted"] + 0) \
+            "," q("timestamp_only") ":" (n[lab, "timestamp"] + 0) \
+            "," q("metadata") ":" (n[lab, "metadata"] + 0) \
+            "," q("new_folders") ":" (n[lab, "newfolder"] + 0) \
+            "," q("failed") ":" (n[lab, "failed"] + 0) \
+            "," q("examples") ":["
+        for (j = 1; j <= ex[lab]; j++) {
+          if (j > 1) o = o ","
+          o = o q(sample[lab, j])
+        }
+        o = o "]}"
+        if (out != "") out = out ","
+        out = out o
+      }
+      print out
+    }
+  ' "$CHANGES_FILE"
+}
+
 pending_json() {
   [ -s "$PENDING_FILE" ] || { printf '\n\n'; return 0; }
   awk -v MAX="$MAX_GROUPS" -v LEGACY_MAX=200 -v EX=2 '
@@ -358,6 +425,7 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
   _pending=""
   _groups=""
   _count=0
+  _changes="$(changes_json)"
   if [ -s "$PENDING_FILE" ]; then
     _count="$(wc -l < "$PENDING_FILE" | tr -d ' ')"
     _both="$(pending_json)"
@@ -395,6 +463,7 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
   "pending_count": $_count,
   "pending": [$_pending],
   "pending_groups": [$_groups],
+  "changes": [$_changes],
   "error": "$(json_escape "${2:-}")"
 }
 JSON
@@ -411,6 +480,7 @@ cleanup() {
   [ "$FINISHED" -eq 0 ] && write_state failed "interrupted"
   [ "${LOCK_HELD:-0}" -eq 1 ] && rmdir "$LOCK_DIR" 2>/dev/null
   rm -f "$FILTER_FILE" "$PENDING_FILE" "$RCLONE_CONF" "$UNREADABLE_FILE" \
+        "$CHANGES_FILE" \
         "$HOLD_FILE" "$FILTER_FILE.hold" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
         /tmp/media-sync.errs.$$ 2>/dev/null
@@ -465,6 +535,7 @@ fi
 trap cleanup EXIT INT TERM
 mkdir -p "$(dirname "$STATE_FILE")"
 : > "$PENDING_FILE"
+: > "$CHANGES_FILE"
 LAST_SUCCESS="$(prev_field last_success)"
 
 # Neither a dry run nor a scan writes anything, so they take no lock.
@@ -574,23 +645,32 @@ RCLONE_BASE="--update --checkers $WEBDAV_PARALLEL --transfers 4"
 RCLONE_NET="--contimeout 30s --timeout 5m --retries 3 --low-level-retries 5"
 [ "$WEBDAV_HTTP1" -eq 1 ] && RCLONE_NET="$RCLONE_NET --disable-http2"
 
+# Whether the per-file lines reach the log. They are always *asked* for, since
+# the run summary is counted from them, but at the quieter settings they are
+# counted and dropped rather than printed.
+SHOW_FILES=0
 if [ "$DRY_RUN" -eq 1 ]; then
   RSYNC_OUT="--dry-run --itemize-changes --stats"
   RCLONE_OUT="--dry-run -v"
+  SHOW_FILES=1
 else
   case "$VERBOSITY" in
-    quiet)    RSYNC_OUT="--info=stats0";                    RCLONE_OUT="-q" ;;
-    files)    RSYNC_OUT="-v --info=stats2";                 RCLONE_OUT="-v" ;;
-    changes)  RSYNC_OUT="-v --itemize-changes --info=stats2"; RCLONE_OUT="-v" ;;
+    quiet)    RSYNC_OUT="--info=stats0 --itemize-changes";    RCLONE_OUT="-v" ;;
+    files)    RSYNC_OUT="-v --itemize-changes --info=stats2"; RCLONE_OUT="-v"
+              SHOW_FILES=1 ;;
+    changes)  RSYNC_OUT="-v --itemize-changes --info=stats2"; RCLONE_OUT="-v"
+              SHOW_FILES=1 ;;
     # A per-file progress bar only makes sense on a terminal. Anywhere else
     # use the single aggregate line, so a log stays readable.
-    progress) if [ -t 1 ]; then RSYNC_OUT="-v --progress --info=stats2"
+    progress) if [ -t 1 ]; then RSYNC_OUT="-v --itemize-changes --progress --info=stats2"
                                 RCLONE_OUT="-v --progress"
-              else                RSYNC_OUT="-v --info=progress2,stats2"
-                                RCLONE_OUT="-v --stats 15s"; fi ;;
+              else                RSYNC_OUT="-v --itemize-changes --info=progress2,stats2"
+                                RCLONE_OUT="-v --stats 15s"; fi
+              SHOW_FILES=1 ;;
     debug)    RSYNC_OUT="-vv --itemize-changes --info=progress2,stats2"
-              RCLONE_OUT="-vv" ;;
-    *)        RSYNC_OUT="--info=stats2";                    RCLONE_OUT="" ;;
+              RCLONE_OUT="-vv"
+              SHOW_FILES=1 ;;
+    *)        RSYNC_OUT="--info=stats2 --itemize-changes";    RCLONE_OUT="-v" ;;
   esac
 fi
 
@@ -1008,14 +1088,40 @@ remove_leftover() {   # $1 = destination root, $2 = path relative to it
 # differ ('.' same, letter differs, '+' newly created).
 #
 # Written without regex intervals, because busybox awk is what runs this.
+# Both transports are asked for a line per file, because the run summary is
+# counted from them. At the quieter settings those lines are dropped here
+# rather than never asked for, so the log reads as it always did.
 humanize() {
-  awk '
-    {
-      if (substr($0,1,10) == "*deleting ") {
-        printf "       %-10s %s\n", "deleted", substr($0,13)
+  awk -v show="${SHOW_FILES:-1}" '
+    # rsync says a deletion like this.
+    substr($0, 1, 10) == "*deleting " {
+      if (show) printf "       %-10s %s\n", "deleted", substr($0, 13)
+      next
+    }
+
+    # rclone says what it did to each file at info level: "<date> <time>
+    # INFO  : <path>: <what>". Everything it says at that level is per-file
+    # chatter as far as a sync log is concerned.
+    / INFO +: / {
+      if (!show) next
+      line = $0
+      sub(/^[^ ]* [^ ]* INFO +: /, "", line)
+      if (match(line, /^.*: /)) {
+        path = substr(line, 1, RLENGTH - 2)
+        act  = substr(line, RLENGTH + 1)
+        if (index(act, "Copied (new)") == 1)                   verb = "new"
+        else if (index(act, "Copied (replaced existing)") == 1) verb = "updated"
+        else if (index(act, "Updated modification time") == 1)  verb = "timestamp"
+        else if (index(act, "Deleted") == 1)                    verb = "deleted"
+        else { print line; next }
+        printf "  %s %-10s %s\n", "    ", verb, path
         next
       }
+      print line
+      next
+    }
 
+    {
       ok = 0
       if (length($0) > 12 && substr($0,12,1) == " ") {
         y = substr($0,1,1); x = substr($0,2,1); a = substr($0,3,9)
@@ -1026,6 +1132,7 @@ humanize() {
         }
       }
       if (!ok) { print; next }
+      if (!show) next
 
       arrow = (y == "<") ? "up  " : (y == ">") ? "down" : "    "
       if (a == "+++++++++")                  verb = (x == "d") ? "new folder" : "new"
@@ -1040,45 +1147,73 @@ humanize() {
 
 # Count what a run actually did, from the same captured output. Silent unless
 # rsync was asked to itemize, since otherwise there is nothing to count.
-tally() {   # $1 = label, $2 = captured raw rsync output
+# Count what a transfer did, record it, and say so once.
+#
+# Both transports are read: rsync itemises with a nine-column code, rclone
+# says it in words at info level. Until now only the first was understood, so
+# a WebDAV run never reported what it had moved at all.
+#
+# Every item is written to the changes file as "label<tab>verb<tab>path", so
+# the run can be summarised afterwards rather than only as it goes past.
+tally() {   # $1 = label, $2 = captured raw transfer output
   [ -s "$2" ] || return 0
   awk -v label="$1" '
-    {
-      if (substr($0,1,10) == "*deleting ") { del++; next }
+    BEGIN { TAB = sprintf("%c", 9) }
+    function rec(verb, path) { printf "%s%s%s%s%s\n", label, TAB, verb, TAB, path }
 
-      ok = 0
-      if (length($0) > 12 && substr($0,12,1) == " ") {
-        y = substr($0,1,1); x = substr($0,2,1); a = substr($0,3,9)
-        if (index("<>ch.", y) > 0 && index("fdLDS", x) > 0) {
-          ok = 1
-          for (i = 1; i <= 9; i++)
-            if (index(".+cstpoguax", substr(a,i,1)) == 0) { ok = 0; break }
-        }
-      }
-      if (!ok) next
+    substr($0, 1, 10) == "*deleting " { rec("deleted", substr($0, 13)); next }
 
-      if (a == "+++++++++")                  { if (x == "d") dir++; else new++ }
-      else if (y == ".")                     meta++
-      else if (index(a,"s") || index(a,"c")) upd++
-      else                                   ts++
+    / INFO +: / {
+      line = $0
+      sub(/^[^ ]* [^ ]* INFO +: /, "", line)
+      if (!match(line, /^.*: /)) next
+      path = substr(line, 1, RLENGTH - 2)
+      act  = substr(line, RLENGTH + 1)
+      if (index(act, "Copied (new)") == 1)                    rec("new", path)
+      else if (index(act, "Copied (replaced existing)") == 1) rec("updated", path)
+      else if (index(act, "Updated modification time") == 1)  rec("timestamp", path)
+      else if (index(act, "Deleted") == 1)                    rec("deleted", path)
+      next
     }
-    END {
-      if (new + upd + ts + meta + dir + del == 0) exit 0
 
-      out = (new+0) " new, " (upd+0) " updated"
-      if (ts   > 0) out = out ", " ts " timestamp-only"
-      if (meta > 0) out = out ", " meta " metadata"
-      if (dir  > 0) out = out ", " dir " new folder(s)"
-      if (del  > 0) out = out ", " del " deleted"
+    {
+      if (length($0) <= 12 || substr($0,12,1) != " ") next
+      y = substr($0,1,1); x = substr($0,2,1); a = substr($0,3,9)
+      if (index("<>ch.", y) == 0 || index("fdLDS", x) == 0) next
+      for (i = 1; i <= 9; i++)
+        if (index(".+cstpoguax", substr(a,i,1)) == 0) next
+
+      path = substr($0, 13)
+      if (a == "+++++++++")                  rec((x == "d") ? "newfolder" : "new", path)
+      else if (y == ".")                     rec("metadata", path)
+      else if (index(a,"s") || index(a,"c")) rec("updated", path)
+      else                                   rec("timestamp", path)
+    }
+  ' "$2" >> "$CHANGES_FILE"
+
+  # Say it once, in the same words as before.
+  awk -v label="$1" '
+    BEGIN { FS = sprintf("%c", 9) }
+    $1 != label { next }
+    { n[$2]++ }
+    END {
+      total = n["new"] + n["updated"] + n["timestamp"] + n["metadata"] \
+            + n["newfolder"] + n["deleted"]
+      if (total == 0) exit 0
+      out = (n["new"]+0) " new, " (n["updated"]+0) " updated"
+      if (n["timestamp"] > 0) out = out ", " n["timestamp"] " timestamp-only"
+      if (n["metadata"]  > 0) out = out ", " n["metadata"] " metadata"
+      if (n["newfolder"] > 0) out = out ", " n["newfolder"] " new folder(s)"
+      if (n["deleted"]   > 0) out = out ", " n["deleted"] " deleted"
       printf "[%s] %s\n", label, out
 
       # When nothing really changed but files moved anyway, the destination is
       # almost certainly not preserving times or permissions. Say so once,
       # rather than leaving it buried in the per-file lines.
-      if (ts > 20 && ts > new + upd)
-        printf "[%s] %d file(s) were re-sent only because their timestamps or permissions differ, not their contents.\n[%s] That usually means the destination cannot preserve them - see the app documentation.\n", label, ts, label
+      if (n["timestamp"] > 20 && n["timestamp"] > n["new"] + n["updated"])
+        printf "[%s] %d file(s) were re-sent only because their timestamps or permissions differ, not their contents.\n[%s] That usually means the destination cannot preserve them - see the app documentation.\n", label, n["timestamp"], label
     }
-  ' "$2"
+  ' "$CHANGES_FILE"
 }
 
 # ---- items awaiting a decision ---------------------------------------------
@@ -1230,6 +1365,17 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
     _failed=0
     if [ -s "$_errs" ]; then
       _failed="$(wc -l < "$_errs" | tr -d ' ')"
+      # Record them with the rest of what the run did, so the summary can say
+      # what did not go as well as what did.
+      awk -v label="$label" '
+        BEGIN { TAB = sprintf("%c", 9) }
+        {
+          line = $0
+          sub(/^[^ ]* [^ ]* ERROR *: /, "", line)
+          sub(/^rsync: /, "", line)
+          printf "%s%sfailed%s%s\n", label, TAB, TAB, line
+        }
+      ' "$_errs" >> "$CHANGES_FILE"
     fi
     if [ "$_failed" -gt 0 ]; then
       RUN_HAD_ERRORS=1
