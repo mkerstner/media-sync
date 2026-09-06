@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.6
+
+- Wording only. The full comparison was described as the way to catch changes
+  made "without Nextcloud knowing". Nextcloud is one WebDAV server among
+  several, and the point holds for any of them: whatever serves the share is
+  what keeps the change markers, so anything writing to the storage underneath
+  it leaves those markers untouched. Said that way instead.
+
 ## 2.3.5
 
 Files deleted on the Home Assistant side went unreported again, this time for

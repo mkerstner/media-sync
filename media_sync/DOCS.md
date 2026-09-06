@@ -583,8 +583,8 @@ A full comparison once a day, to catch anything the quick check could not see.
 
 The quick check trusts the server when it says a folder has not changed. That
 is almost always right, and there is one case where it is not: if the storage
-behind a WebDAV share is written to directly - by something other than
-Nextcloud - the server may not know, and will keep saying nothing has changed.
+behind a WebDAV share is written to by anything other than the server itself,
+the server has no way of noticing, and will keep saying nothing has changed.
 A run with `--full` ignores that answer and compares everything.
 
 ```yaml
@@ -610,7 +610,7 @@ Overnight is the right slot for it.
 | --- | --- | --- |
 | How often | Every few minutes | Daily, or weekly |
 | Costs | One request when nothing changed | A full walk, every time |
-| Notices | Anything Nextcloud knows about | Everything, including changes made behind Nextcloud's back |
+| Notices | Anything the server knows about | Everything, including changes made behind the server's back |
 
 Running both is the point: the frequent one keeps things current, the rare one
 makes sure the frequent one has not been quietly missing something.
