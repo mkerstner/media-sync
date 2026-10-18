@@ -253,22 +253,37 @@ bandwidth, and the things that help are the ones that reduce or overlap them:
 
   Deeper is not automatically better: each level asks more questions, and past
   a point asking costs more than looking. Anything it cannot work out - a name
-  it will not risk decoding, a folder that vanished, an answer it did not
-  expect - falls back to comparing that branch in full.
+  it cannot decode safely, an answer it did not expect - falls back to
+  comparing that branch in full. A folder that has gone from the server is
+  named, so its counterpart here is compared and the deletion offered.
+
+  For a tree where changes happen several folders down - documents filed by
+  year and month, say - raise it to 5 or 6. A level only costs anything where
+  something actually changed, so a deep setting is cheap on a quiet share.
 
   That setting is about the server. The Home Assistant side is narrowed too,
   and needs no setting: one walk of the local folder finds everything whose
   time has moved since the last sync, and the folders those sit in are added
   to the comparison. Deleting a file moves the folder holding it, deleting a
   folder moves its parent, and editing a file moves the file - taking the
-  folder in each case covers all three.
+  folder in each case covers all three. When something came or went directly
+  in the pair folder, the names at its top are compared with the ones on
+  record from the last sync, and only those are added.
 
-  The two answers are added together, so a run compares what moved on the
-  server *and* what moved here. If either side cannot give an answer the whole
-  pair is compared, which is what would have happened anyway. The local side
-  gives up when something was added or removed directly in the pair root, or
-  when more than two hundred folders have moved - past that the filter costs
-  more than the comparison it saves.
+  The answers are added together, with the items still waiting for a decision
+  and anything that did not go through last time, so a run compares what
+  moved on the server, what moved here, and what is still open - and nothing
+  else. Past two hundred folders they are rolled up to their parents rather
+  than abandoned. The log says which it was:
+
+  ```
+  [Media] comparing only what changed: 2 folder(s) changed here, 1 on the server, 84 item(s) waiting for a decision
+  [Documents] comparing the whole pair - there is no record of an earlier sync to compare against yet
+  ```
+
+  The whole pair is compared on the first run, on a `--full` run, when the
+  include list is in use, or when the server does not answer - and the line
+  says which.
 
 - **Parallel WebDAV requests**, under Advanced, decides how many of those
   round trips happen at once. It defaults to 16.
@@ -557,10 +572,23 @@ copy it had just restored stayed behind. The same file would come round again
 as a candidate in the opposite direction, run after run. Holding it means
 neither side moves until you say which one is right.
 
-A pair with an open review is also never skipped by the quick change check.
-Both sides can be perfectly still while the question is unanswered, and a
-skipped pair reports nothing at all - so the notification would clear itself
-and the list would be gone.
+An open review does not stop the quick change check from working. Items
+waiting for a decision are carried from one run to the next: a pair where
+nothing has changed is skipped and its open items stay in the review, still
+held, exactly as they were. When something has changed, the comparison takes
+in the waiting items along with whatever moved, so the review stays current
+without the whole pair being compared. Until 2.5.0 any open item meant a full
+comparison on every run until the review was empty - and in both directions
+every new file waits there first, so for a library growing on both sides that
+was very nearly always.
+
+The same goes for a run in one direction only. A pull cannot answer for an
+item waiting on the push side, so it keeps it in the review and leaves it
+where it is, instead of copying back a file whose deletion here the review is
+asking about.
+
+When the same items turn up again unanswered, the log says so in one line
+rather than listing them all again on every run.
 
 ### Before anything is deleted
 
@@ -599,7 +627,8 @@ The quick check trusts the server when it says a folder has not changed. That
 is almost always right, and there is one case where it is not: if the storage
 behind a WebDAV share is written to by anything other than the server itself,
 the server has no way of noticing, and will keep saying nothing has changed.
-A run with `--full` ignores that answer and compares everything.
+A run with `--full` ignores that answer and compares everything, and the
+records the quick check works from are started afresh from it.
 
 ```yaml
 automation:
@@ -636,7 +665,9 @@ run in `/config/media_sync/request.json`, starts the app, and reads the outcome
 from `/config/media_sync/state.json`.
 
 Anything that would have been deleted is also written out in readable form to
-`/config/media_sync/deletions.txt`.
+`/config/media_sync/deletions.txt` - whenever the list changes, not on every
+run. Past 5 MB only its most recent part is kept, because it lives in
+`/config` and goes into every backup.
 
 The state file also carries what the run moved: for each folder pair and
 direction, how many files were new, updated, deleted, re-sent for their

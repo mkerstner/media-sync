@@ -160,6 +160,9 @@ KNOWN_HOSTS="${KNOWN_HOSTS:-$SSH_DIR/known_hosts}"
 STATE_DIR="${STATE_DIR:-/config/media_sync}"
 STATE_FILE="${STATE_FILE:-$STATE_DIR/state.json}"
 DELETE_REPORT="${DELETE_REPORT:-$STATE_DIR/deletions.txt}"
+# The report is for reading, never read back, and it lives in /config, which
+# goes into every backup. Past this size only its most recent part is kept.
+DELETE_REPORT_MAX_BYTES="${DELETE_REPORT_MAX_BYTES:-5242880}"
 # Full candidate list, rewritten each run. The review UI groups these by
 # folder, but every action resolves back to exact paths from here - a folder
 # with two candidates may hold hundreds of properly synced files.
@@ -186,6 +189,27 @@ UNREADABLE_FILE="/tmp/media-sync.unreadable.$$"
 # copy that had just been restored - so the same file comes back round as a
 # candidate in the opposite direction, run after run.
 HOLD_FILE="/tmp/media-sync.hold.$$"
+# The review list as the previous run left it. Whatever this run does not look
+# at again - a pair skipped as unchanged, a direction this run does not sync -
+# is carried over from here, still waiting and still held.
+PREV_PENDING="/tmp/media-sync.prevpending.$$"
+# Paths in the current pair that did not go through: a transfer that failed, a
+# folder that could not be read. Kept with the pair, so the next run looks at
+# them again even when nothing around them has changed.
+RETRY_FILE="/tmp/media-sync.retry.$$"
+# What the server said about the folders the change check visited, and which
+# of them have gone. Held back until the pair has synced; see record_pair_state.
+SEEN_FILE="/tmp/media-sync.seen.$$"
+GONE_FILE="/tmp/media-sync.gone.$$"
+# Taken as each pair starts: the time later changes count from, and what the
+# top of the local folder held then.
+PAIR_MARK="/tmp/media-sync.mark.$$"
+PAIR_TOP="/tmp/media-sync.top.$$"
+NARROW_FILE="/tmp/media-sync.narrow.$$"
+WHY_FILE="/tmp/media-sync.why.$$"
+PAIR_ETAG=""
+PAIR_TOP_OK=0
+STORE_FRESH=0
 # rclone announces a missing config file on every invocation. The backend is
 # configured through the environment on purpose, so there is nothing to put in
 # one - but an empty file it can find is quieter than a notice per command.
@@ -198,6 +222,10 @@ NO_HOP=0; DRY_RUN=0; SCAN_ONLY=0; DO_PULL=1; DO_PUSH=1; ASSUME_YES=0
 RESOLVE=0
 FORCE_REMOVAL=0
 CHECK_DELETES=1
+# Compare everything this run, ignoring the server's word that a folder has
+# not changed. The records are still written afterwards, and a full
+# comparison is the best starting point they can have.
+FULL=0
 FWD=""
 
 for arg in "$@"; do
@@ -209,7 +237,7 @@ for arg in "$@"; do
     --yes)             ASSUME_YES=1;    FWD="$FWD --yes" ;;
     --no-delete-check) CHECK_DELETES=0; FWD="$FWD --no-delete-check" ;;
     --force-removal)   FORCE_REMOVAL=1; FWD="$FWD --force-removal" ;;
-    --full)            SKIP_UNCHANGED=0; FWD="$FWD --full" ;;
+    --full)            FULL=1;          FWD="$FWD --full" ;;
     --resolve)         RESOLVE=1;       FWD="$FWD --resolve" ;;
     -q|--quiet)        VERBOSITY=quiet;    FWD="$FWD --quiet" ;;
     -v|--verbose)      VERBOSITY=files;    FWD="$FWD --verbose" ;;
@@ -232,6 +260,7 @@ else                                                    DIRECTION="push"; fi
 
 now_iso() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+TAB="$(printf '\t')"
 
 STARTED="$(now_iso)"
 FINISHED=0
@@ -482,6 +511,8 @@ cleanup() {
   rm -f "$FILTER_FILE" "$PENDING_FILE" "$RCLONE_CONF" "$UNREADABLE_FILE" \
         "$CHANGES_FILE" \
         "$HOLD_FILE" "$FILTER_FILE.hold" \
+        "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" \
+        "$PAIR_MARK" "$PAIR_TOP" "$NARROW_FILE" "$WHY_FILE" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
         /tmp/media-sync.errs.$$ 2>/dev/null
   true
@@ -536,6 +567,7 @@ trap cleanup EXIT INT TERM
 mkdir -p "$(dirname "$STATE_FILE")"
 : > "$PENDING_FILE"
 : > "$CHANGES_FILE"
+if [ -s "$PENDING_TSV" ]; then cp "$PENDING_TSV" "$PREV_PENDING"; else : > "$PREV_PENDING"; fi
 LAST_SUCCESS="$(prev_field last_success)"
 
 # Neither a dry run nor a scan writes anything, so they take no lock.
@@ -546,6 +578,22 @@ if [ "$MODE" = "sync" ]; then
     exit 0
   }
   LOCK_HELD=1
+
+  # Records from before 2.5.0 meant something slightly different, and the bugs
+  # that release fixes may have left them out of step with what is really on
+  # either side. The first run compares in full and starts them afresh.
+  rm -f "$STATE_DIR"/.pair2-* "$STATE_DIR"/.pair3-* "$STATE_DIR"/.dirs-* 2>/dev/null || true
+
+  # Keep the most recent part of an outgrown report, starting at the heading
+  # of a scan so no list is cut in half.
+  if [ -f "$DELETE_REPORT" ] \
+     && [ "$(wc -c < "$DELETE_REPORT" | tr -d ' ')" -gt "$DELETE_REPORT_MAX_BYTES" ]; then
+    tail -c "$(( DELETE_REPORT_MAX_BYTES / 2 ))" "$DELETE_REPORT" \
+      | awk 'started || /^### [^ ]/ { started = 1; print }' > "$DELETE_REPORT.trim" \
+      && mv "$DELETE_REPORT.trim" "$DELETE_REPORT"
+    rm -f "$DELETE_REPORT.trim"
+    log "NOTE: $DELETE_REPORT had grown past $(( DELETE_REPORT_MAX_BYTES / 1048576 )) MB - kept its most recent part"
+  fi
 fi
 
 write_state running ""
@@ -639,6 +687,17 @@ RSYNC_BASE="-a -u --partial --human-readable --modify-window=1"
 # --update is rclone's equivalent of rsync -u: never replace a destination
 # file that is newer. Run both ways, that is the same newest-wins merge.
 RCLONE_BASE="--update --checkers $WEBDAV_PARALLEL --transfers 4"
+
+# Leave folder times alone. rclone otherwise stamps the folders it passes
+# through, all the way up from a file it copies - so one photo pulled into a
+# folder four levels down made every folder above it look changed, and the
+# next run compared that whole branch again. On the server each of those is a
+# request of its own. Older rclone does not know the option, so it is only
+# passed when this one does.
+if [ "$PROTOCOL" = "webdav" ] \
+   && rclone help flags 2>/dev/null | grep -q -- '--no-update-dir-modtime'; then
+  RCLONE_BASE="$RCLONE_BASE --no-update-dir-modtime"
+fi
 
 # Without these a dead connection is indistinguishable from a slow one, and
 # the run waits for ever rather than failing with something to read.
@@ -1223,6 +1282,30 @@ hold_paths() {   # $1 = newline separated paths
   printf '%s\n' "$1" >> "$HOLD_FILE"
 }
 
+# Keep the open items of one label that this run does not look at again: in
+# a pair skipped as unchanged, or in a direction this run does not sync. They
+# stay in the review and stay held, exactly as the previous run left them.
+#
+# Without this, anything a run did not scan dropped out of the review - and a
+# pull-only run copied back the very files whose deletion the review was
+# asking about, answering the question without anyone being asked.
+carry_pending() {   # $1 = label
+  [ -s "$PREV_PENDING" ] || return 0
+  _cp="$(awk -F "$TAB" -v l="$1" '$1 == l' "$PREV_PENDING")"
+  [ -n "$_cp" ] || return 0
+  printf '%s\n' "$_cp" >> "$PENDING_FILE"
+  printf '%s\n' "$_cp" | cut -f3 >> "$HOLD_FILE"
+  log "[$1] $(printf '%s\n' "$_cp" | wc -l | tr -d ' ') item(s) still waiting for a decision - kept in the review"
+}
+
+# Whether a label turned up exactly the items the review already held for it.
+same_as_before() {   # $1 = label, $2 = newline separated paths
+  [ -s "$PREV_PENDING" ] || return 1
+  _sb="$(awk -F "$TAB" -v l="$1" '$1 == l { print $3 }' "$PREV_PENDING" | sort)"
+  [ -n "$_sb" ] || return 1
+  [ "$_sb" = "$(printf '%s\n' "$2" | sort)" ]
+}
+
 # Turn those into filter rules and put them at the *front* of the filter file.
 # rsync and rclone both act on the first rule that matches, so an include
 # whitelist further down would otherwise win and the item would move anyway.
@@ -1235,16 +1318,19 @@ apply_holds() {
       [ -n "$_h" ] || continue
       # These are names, not patterns. Both tools read the same escape, so a
       # folder called "Season [2020]" is held rather than read as a character
-      # class that matches nothing and quietly lets the item through. The
-      # escape is built by code point: a literal one does not survive the
-      # layers of quoting between here and awk.
-      _e="$(printf '%s' "$_h" | awk '
+      # class that matches nothing and quietly lets the item through. rclone
+      # also reads {a,b} as a choice, so braces are escaped for it - but not
+      # for rsync, which takes a backslash literally in a pattern without a
+      # wildcard. The escape is built by code point: a literal one does not
+      # survive the layers of quoting between here and awk.
+      if [ "$PROTOCOL" = "webdav" ]; then _special="*?[]{}"; else _special="*?[]"; fi
+      _e="$(printf '%s' "$_h" | awk -v special="$_special" '
         BEGIN { BS = sprintf("%c", 92) }
         {
           out = ""
           for (i = 1; i <= length($0); i++) {
             c = substr($0, i, 1)
-            if (index("*?[]" BS, c) > 0) out = out BS
+            if (index(special BS, c) > 0) out = out BS
             out = out c
           }
           print out
@@ -1281,20 +1367,32 @@ scan_one_way() {   # $1 = label, $2 = source, $3 = destination
     head -n 10 "$UNREADABLE_FILE" | sed 's/^/      /'
     [ "$_bad" -gt 10 ] && log "      ... and $(( _bad - 10 )) more"
     log "[$label] nothing inside them is offered for deletion until they can be read"
+    cat "$UNREADABLE_FILE" >> "$RETRY_FILE"
   fi
 
   [ -n "$dels" ] || return 0
 
   count="$(printf '%s\n' "$dels" | wc -l | tr -d ' ')"
-  log "[$label] $count item(s) present in the destination but not the source:"
-  printf '%s\n' "$dels" | sed 's/^/      /'
-  {
-    echo "### $label  $(now_iso)  -  $count item(s)"
-    echo "###   from: $src"
-    echo "###   to:   $dst"
-    printf '%s\n' "$dels"
-    echo
-  } >> "$DELETE_REPORT"
+  # A review nobody has answered yet turns up the same list on every run.
+  # Printing it in full each time buried everything else in the log, and
+  # appending it to the report each time grew that file without bound - so
+  # an unchanged list that is going to be left alone again is said in one
+  # line. Anything about to be deleted, or asked about on a terminal, is
+  # always listed.
+  if [ "$ASSUME_YES" -eq 0 ] && { [ "$MODE" != "sync" ] || [ ! -t 0 ]; } \
+     && same_as_before "$label" "$dels"; then
+    log "[$label] the same $count item(s) as last time are still waiting for a decision"
+  else
+    log "[$label] $count item(s) present in the destination but not the source:"
+    printf '%s\n' "$dels" | sed 's/^/      /'
+    {
+      echo "### $label  $(now_iso)  -  $count item(s)"
+      echo "###   from: $src"
+      echo "###   to:   $dst"
+      printf '%s\n' "$dels"
+      echo
+    } >> "$DELETE_REPORT"
+  fi
 
   if [ "$MODE" != "sync" ]; then
     record_pending "$label" "$dels"
@@ -1376,6 +1474,21 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
           printf "%s%sfailed%s%s\n", label, TAB, TAB, line
         }
       ' "$_errs" >> "$CHANGES_FILE"
+      # Remember which items they were, so the next run tries them again
+      # rather than counting on something else nearby to change first.
+      # rclone names the item before the first ": "; its lines about the
+      # operation as a whole name no item and are left out.
+      awk '
+        {
+          line = $0
+          if (!sub(/^[^ ]* [^ ]* ERROR *: /, "", line)) next
+          i = index(line, ": ")
+          if (i < 2) next
+          p = substr(line, 1, i - 1)
+          if (p ~ /^Attempt [0-9]/ || index(p, " root ") > 0 || index(p, "file system at ") > 0) next
+          print p
+        }
+      ' "$_errs" >> "$RETRY_FILE"
     fi
     if [ "$_failed" -gt 0 ]; then
       RUN_HAD_ERRORS=1
@@ -1397,120 +1510,43 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
 # root answers "has anything changed on the server", where the alternative is
 # listing every directory below it.
 #
-# Each pair keeps one small file: its contents are the etag as of the last
-# completed sync, and its modification time is when that sync happened, which
-# is what the local side gets compared against.
+# Each pair keeps a few small files next to the state file:
+#
+#   .pair4-<pair>   the root etag as of the last sync; its modification time is
+#                   when that sync started, which is what the local side gets
+#                   compared against
+#   .dirs2-<pair>   the etags of the folders the change check has visited
+#   .top-<pair>     the names at the top of the local folder at that time
+#   .retry-<pair>   anything that did not go through, to be looked at again
+#
+# Items waiting for a review decision used to make a pair throw its record
+# away, so that the pair could not be skipped and the review would be raised
+# again. The cost was a full comparison on every run until the review was
+# empty - and in both directions every new file waits in the review, so for a
+# library that grows on both sides it was very nearly never empty. Those items
+# are now carried from one run to the next instead, see carry_pending.
 
 # Not every find understands -quit, and one that does not prints an error and
 # gives up. Reading that as "nothing has changed" would hide every deletion
 # made on this side, so which form to use is settled once, here.
 if find . -maxdepth 0 -quit >/dev/null 2>&1; then FIND_QUIT="-quit"; else FIND_QUIT=""; fi
 
-# Whether anything in the local half of a pair has been touched since the
-# stamp was written. A change moves the time of the file; a deletion moves the
-# time of the folder that held it.
-#
-# Anything this cannot establish counts as changed. That is the rule
-# everywhere else in this file, and it matters most here: a find that fails
-# prints nothing, and treating nothing as "all quiet" is exactly how files
-# deleted on this side go unnoticed.
-LOCAL_CHANGE=""
-local_changed() {   # $1 = stamp file, $2 = local path
-  LOCAL_CHANGE=""
-  [ -f "$1" ] || return 0
-  [ -d "$2" ] || return 0
-  if LOCAL_CHANGE="$(find "$2" -newer "$1" -print $FIND_QUIT 2>/dev/null)"; then
-    [ -n "$LOCAL_CHANGE" ] || return 1
-    return 0
-  fi
-  LOCAL_CHANGE=""
-  return 0
+# Whether this run keeps the records above at all. They only mean something
+# over WebDAV, and only when skipping unchanged folders is switched on.
+recording_on() {
+  [ "$SKIP_UNCHANGED" -eq 1 ] && [ "$PROTOCOL" = "webdav" ] && [ "$MODE" != "resolve" ]
 }
 
-# Most changed folders worth naming. Past this the filter stops being cheaper
-# than the comparison it saves, so the whole pair is compared instead.
-MAX_NARROW_DIRS="${MAX_NARROW_DIRS:-200}"
+pair_key()   { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+pair_stamp() { printf '%s/.pair4-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+pair_dirs()  { printf '%s/.dirs2-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+pair_top()   { printf '%s/.top-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+pair_retry() { printf '%s/.retry-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 
-# Include rules covering the folders that changed on this side.
-#
-# The server-side descent cannot see these - a deletion here moves nothing
-# there - and until now that meant comparing the whole pair whenever anything
-# here had moved, which on a large share is the slowest thing the app does.
-#
-# One walk gives every path whose time moved. What matters is the folder each
-# one sits in: deleting a file moves the folder holding it, deleting a folder
-# moves its parent, and changing a file in place moves only the file. Taking
-# the folder in all three cases covers all three.
-#
-# Prints nothing and returns non-zero when it cannot narrow usefully. The
-# caller then compares the whole pair, which is what it would have done anyway.
-local_filter() {   # $1 = stamp file, $2 = local path
-  [ -f "$1" ] || return 1
-  [ -d "$2" ] || return 1
-
-  _lfd="/tmp/media-sync.lfd.$$"
-  _lff="/tmp/media-sync.lff.$$"
-  _lfa="/tmp/media-sync.lfa.$$"
-  if ! find "$2" -newer "$1" -type d -print > "$_lfd" 2>/dev/null; then
-    rm -f "$_lfd" "$_lff"; return 1
-  fi
-  if ! find "$2" -newer "$1" -type f -print > "$_lff" 2>/dev/null; then
-    rm -f "$_lfd" "$_lff"; return 1
-  fi
-  { cat "$_lfd"; sed 's|/[^/]*$||' "$_lff"; } | sort -u > "$_lfa"
-  rm -f "$_lfd" "$_lff"
-
-  _lfout="$(awk -v base="${2%/}" -v cap="$MAX_NARROW_DIRS" '
-    BEGIN { BS = sprintf("%c", 92); n = 0 }
-    # A name is a literal here, not a pattern, so the characters a filter
-    # reads as wildcards are escaped by code point.
-    function esc(s,   out, i, c) {
-      out = ""
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (index("*?[]" BS, c) > 0) out = out BS
-        out = out c
-      }
-      return out
-    }
-    # The pair root itself moving means something was added or removed
-    # directly in it. A top-level folder that has gone leaves nothing to name,
-    # so that case gives up and the whole pair is compared.
-    $0 == base { root = 1; next }
-    substr($0, 1, length(base) + 1) != base "/" { next }
-    {
-      rel = substr($0, length(base) + 2)
-      if (rel == "" || (rel in seen)) next
-      seen[rel] = 1
-      order[++n] = rel
-    }
-    END {
-      if (root || n == 0 || n > cap) exit 1
-      print "+ /*"
-      for (i = 1; i <= n; i++) {
-        e = esc(order[i])
-        print "+ /" e "/"
-        print "+ /" e "/**"
-        # Everything on the way to it has to stay traversable.
-        m = split(order[i], seg, "/")
-        acc = ""
-        for (j = 1; j < m; j++) {
-          if (seg[j] == "") continue
-          acc = acc seg[j] "/"
-          print "+ /" esc(acc)
-        }
-      }
-    }
-  ' "$_lfa")" || { rm -f "$_lfa"; return 1; }
-  rm -f "$_lfa"
-
-  [ -n "$_lfout" ] || return 1
-  printf '%s\n' "$_lfout" | sort -u
-}
-
-pair_stamp() {   # $1 = pair label
-  printf '%s/.pair3-%s' "$STATE_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
-}
+# Why a pair is compared the way it is, for the log line that says so. Written
+# to a file because the functions that know are run inside command
+# substitutions, where a variable would not survive.
+why() { printf '%s' "$1" > "$WHY_FILE"; }
 
 # When a pair last synced, taken from the stamp's own modification time.
 # Prints nothing if it cannot be read, so callers can leave it out.
@@ -1523,37 +1559,91 @@ stamp_time() {   # $1 = stamp file
   date -d "@$_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null
 }
 
+# A path as it has to appear in a URL: every byte that is not plain and safe is
+# percent-encoded, and the slashes stay. Built from the bytes themselves, so a
+# name holding a space or an umlaut is addressed exactly - curl refuses a URL
+# with a space in it outright, and that used to stop the change check from
+# looking inside any folder whose name had one.
+urlencode_path() {   # $1 = path
+  printf '%s' "$1" | od -An -v -tx1 | awk '
+    BEGIN {
+      HEX = "0123456789abcdef"
+      KEEP = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
+      out = ""
+    }
+    {
+      for (i = 1; i <= NF; i++) {
+        h = tolower($i)
+        d = (index(HEX, substr(h, 1, 1)) - 1) * 16 + index(HEX, substr(h, 2, 1)) - 1
+        c = (d > 32 && d < 127) ? sprintf("%c", d) : ""
+        if (c != "" && index(KEEP, c) > 0) out = out c
+        else out = out "%" toupper(h)
+      }
+    }
+    END { printf "%s", out }
+  '
+}
+
 # The etag of one folder on the server, or nothing if it cannot be read.
 remote_etag() {   # $1 = path below the WebDAV root
   command -v curl >/dev/null 2>&1 || return 0
-  curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 0'       --max-time 30       --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>'       "${WEBDAV_URL%/}/$1" 2>/dev/null     | sed -n 's/.*<[A-Za-z0-9]*:*getetag>\(.*\)<\/[A-Za-z0-9]*:*getetag>.*/\1/p' \
+  curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 0' \
+      --max-time 30 \
+      --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>' \
+      "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null \
+    | sed -n 's/.*<[A-Za-z0-9]*:*getetag>\(.*\)<\/[A-Za-z0-9]*:*getetag>.*/\1/p' \
     | sed 's/&quot;//g; s/"//g' \
     | head -1
 }
 
+# The names directly inside a local folder, one per line, sorted.
+top_names() {   # $1 = local path
+  [ -d "$1" ] || return 1
+  _tn="$(find "$1" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" || return 1
+  printf '%s\n' "$_tn" | BASE="${1%/}" awk '
+    BEGIN { base = ENVIRON["BASE"] }
+    substr($0, 1, length(base) + 1) == base "/" { print substr($0, length(base) + 2) }
+  ' | sort
+}
+
+# Whether anything in the local half of a pair has been touched since the
+# stamp was written. A change moves the time of the file; a deletion moves the
+# time of the folder that held it.
+#
+# Anything this cannot establish counts as changed. That is the rule
+# everywhere else in this file, and it matters most here: a find that fails
+# prints nothing, and treating nothing as "all quiet" is exactly how files
+# deleted on this side go unnoticed.
+local_changed() {   # $1 = stamp file, $2 = local path
+  [ -f "$1" ] || return 0
+  [ -d "$2" ] || return 0
+  if _lc="$(find "$2" -newer "$1" -print $FIND_QUIT 2>/dev/null)"; then
+    [ -n "$_lc" ] || return 1
+    return 0
+  fi
+  return 0
+}
+
 # True when the pair can be skipped. Anything unknown counts as changed, so a
-# failure to read the etag costs a full scan rather than a missed sync.
+# failure to read the etag costs a comparison rather than a missed sync.
+#
+# Items waiting for a review decision no longer keep a pair from being skipped:
+# nothing about them can have changed while both sides stayed quiet, so the
+# caller carries them over as they were.
 pair_unchanged() {   # $1 = label, $2 = remote path, $3 = local path
-  [ "$SKIP_UNCHANGED" -eq 1 ] || return 1
-  [ "$PROTOCOL" = "webdav" ] || return 1
+  recording_on || return 1
+  [ "$FULL" -eq 0 ] || return 1
   case "$MODE" in sync|dry_run) ;; *) return 1 ;; esac
 
   _stamp="$(pair_stamp "$1")"
   [ -f "$_stamp" ] || return 1
 
-  # Items still waiting for a review decision keep the pair live, however
-  # quiet both sides have been. They have to be reported again, and a skipped
-  # pair contributes nothing to the state file - so skipping here would clear
-  # the very notification that is asking about them.
-  if [ -s "$PENDING_TSV" ] && awk -F "$TAB" -v a="$1 pull" -v b="$1 push" \
-       '$1 == a || $1 == b { hit = 1; exit } END { exit hit ? 0 : 1 }' \
-       "$PENDING_TSV"; then
-    return 1
-  fi
+  # Something that did not go through last time is tried again, however quiet
+  # both sides have been since.
+  [ -s "$(pair_retry "$1")" ] && return 1
 
-  _now="$(remote_etag "$2")"
-  [ -n "$_now" ] || return 1
-  [ "$_now" = "$(cat "$_stamp" 2>/dev/null)" ] || return 1
+  [ -n "$PAIR_ETAG" ] || return 1
+  [ "$PAIR_ETAG" = "$(cat "$_stamp" 2>/dev/null)" ] || return 1
 
   # A local change moves the time of the file, a local deletion the time of
   # the folder that held it, so both are caught.
@@ -1562,68 +1652,109 @@ pair_unchanged() {   # $1 = label, $2 = remote path, $3 = local path
   return 0
 }
 
-record_pair_state() {   # $1 = label, $2 = remote path
-  [ "$SKIP_UNCHANGED" -eq 1 ] || return 0
-  [ "$PROTOCOL" = "webdav" ] || return 0
+# Taken as a pair starts, before anything is scanned or moved: the time later
+# changes count from, what the top of the local folder holds, and the server's
+# root etag. Recording these from the end of the run instead would quietly
+# absorb whatever changed on either side while the run was going.
+snapshot_pair() {   # $1 = remote path, $2 = local path
+  PAIR_ETAG=""
+  PAIR_TOP_OK=0
+  : > "$SEEN_FILE"
+  : > "$GONE_FILE"
+  STORE_FRESH=0
+  recording_on || return 0
+  touch "$PAIR_MARK"
+  top_names "$2" > "$PAIR_TOP" 2>/dev/null && PAIR_TOP_OK=1
+  PAIR_ETAG="$(remote_etag "$1")"
+}
+
+# Write down what a pair looked like when it started, now that it has synced.
+# Only a real sync does this - a scan or a rehearsal has not made the two
+# sides agree. Items that did not go through are kept in the retry list rather
+# than holding the whole pair back, so one stubborn file costs a look at that
+# file on the next run, not a comparison of everything.
+record_pair_state() {   # $1 = label
   [ "$MODE" = "sync" ] || return 0
-
-  _now="$(remote_etag "$2")"
-  [ -n "$_now" ] || return 0
+  recording_on || return 0
+  [ -n "$PAIR_ETAG" ] || return 0
   mkdir -p "$STATE_DIR"
-  printf '%s\n' "$_now" > "$(pair_stamp "$1")"
-  seed_pair_dirs "$1" "$2"
+
+  _store="$(pair_dirs "$1")"
+  if [ "$STORE_FRESH" -eq 1 ]; then
+    # A full comparison starts the folder record afresh, from the top level
+    # it saw before it began. Deeper levels fill in as the check visits them.
+    sort -u "$SEEN_FILE" > "$_store.new"
+  else
+    [ -f "$_store" ] || : > "$_store"
+    # Folders that have gone are dropped together with everything below them.
+    # Keeping them made every later run believe a folder had just vanished.
+    GONE="$GONE_FILE" SEEN="$SEEN_FILE" awk -F "$TAB" '
+      BEGIN {
+        while ((getline l < ENVIRON["GONE"]) > 0) gone[l] = 1
+        while ((getline l < ENVIRON["SEEN"]) > 0) {
+          split(l, f, FS)
+          fresh[f[1]] = l
+        }
+      }
+      function under_gone(k,   j) {
+        for (j = 1; j <= length(k); j++)
+          if (substr(k, j, 1) == "/" && (substr(k, 1, j) in gone)) return 1
+        return 0
+      }
+      ($1 in fresh) { next }
+      under_gone($1) { next }
+      { print }
+      END { for (k in fresh) if (!under_gone(k)) print fresh[k] }
+    ' "$_store" | sort -u > "$_store.new"
+  fi
+  mv "$_store.new" "$_store"
+
+  if [ "$PAIR_TOP_OK" -eq 1 ]; then
+    cp "$PAIR_TOP" "$(pair_top "$1")"
+  else
+    rm -f "$(pair_top "$1")"
+  fi
+
+  if [ -s "$RETRY_FILE" ]; then
+    sort -u "$RETRY_FILE" > "$(pair_retry "$1")"
+    log "[$1] $(wc -l < "$(pair_retry "$1")" | tr -d ' ') item(s) did not go through - the next run looks at them again"
+  else
+    rm -f "$(pair_retry "$1")"
+  fi
+
+  # The stamp carries the time the pair started, not the time it finished,
+  # so anything changed here while the run was going still counts as new.
+  # Without that time there is no safe stamp to leave, and the next run
+  # compares the pair in full instead.
+  printf '%s\n' "$PAIR_ETAG" > "$(pair_stamp "$1")"
+  touch -r "$PAIR_MARK" "$(pair_stamp "$1")" 2>/dev/null || rm -f "$(pair_stamp "$1")"
 }
 
-TAB="$(printf '\t')"
-
-# Where a pair's per-folder tags are remembered: "path<tab>tag" per folder.
-pair_dirs() {   # $1 = pair label
-  printf '%s/.dirs-%s' "$STATE_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
-}
-
-# One folder's immediate children: "isdir<tab>raw<tab>tag<tab>name".
+# One folder's immediate children, as the server lists them:
 #
-# The name is empty when the raw form holds anything outside plain ASCII. awk
-# cannot be relied on to rebuild a multi-byte character identically on every
-# implementation, and a name rebuilt wrongly would name the wrong folder. An
-# empty name is treated as "changed" by the caller, so such a folder is synced
-# rather than guessed at.
-propfind_children() {   # $1 = path below the WebDAV root
-  _b="${WEBDAV_URL#*://}"
-  _b="/${_b#*/}"
-  curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
+#   ok
+#   <isdir><tab><name><tab><etag>
+#
+# The first line is "ok" whenever the server answered at all, so an empty
+# folder and a failed request can be told apart. The folder itself is the
+# entry with the fewest path segments and its children have one more, which
+# holds however the server chose to encode the addresses.
+#
+# Names are decoded from the bytes: each %XX becomes an octal escape that
+# printf turns back into exactly that byte. awk cannot be relied on to rebuild
+# a multi-byte character identically on every implementation, and a name
+# rebuilt wrongly would name the wrong folder. Anything that cannot be decoded
+# safely - a slash or a control character hiding in a name, a broken escape -
+# comes back as an empty name, and the caller treats that child as changed.
+propfind_children() {   # $1 = folder below the WebDAV root, "" or ending in /
+  _pc="$(curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
       --max-time 60 \
       --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>' \
-      "${WEBDAV_URL%/}/$1" 2>/dev/null \
-    | awk -v prefix="${_b%/}/$1" '
-        BEGIN { QT = sprintf("%c", 34) }
-        function hex2dec(h,   d, i, c, v) {
-          d = 0
-          for (i = 1; i <= length(h); i++) {
-            c = tolower(substr(h, i, 1))
-            v = index("0123456789abcdef", c) - 1
-            if (v < 0) return -1
-            d = d * 16 + v
-          }
-          return d
-        }
-        function urldecode(s,   out, i, c, n) {
-          out = ""
-          i = 1
-          while (i <= length(s)) {
-            c = substr(s, i, 1)
-            if (c == "%") {
-              if (i + 2 > length(s)) return ""
-              n = hex2dec(substr(s, i + 1, 2))
-              if (n < 32 || n > 126) return ""
-              out = out sprintf("%c", n)
-              i = i + 3
-            } else {
-              out = out c
-              i = i + 1
-            }
-          }
-          return out
+      "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null \
+    | awk '
+        BEGIN {
+          QT = sprintf("%c", 34); BS = sprintf("%c", 92); TAB = sprintf("%c", 9)
+          AP = sprintf("%c", 39); HEX = "0123456789abcdef"
         }
         function field(block, name,   v) {
           if (!match(block, "<[a-zA-Z0-9]*:*" name ">[^<]*")) return ""
@@ -1631,158 +1762,469 @@ propfind_children() {   # $1 = path below the WebDAV root
           sub("^<[a-zA-Z0-9]*:*" name ">", "", v)
           return v
         }
+        function replace_all(s, from, to,   i, out) {
+          out = ""
+          while ((i = index(s, from)) > 0) {
+            out = out substr(s, 1, i - 1) to
+            s = substr(s, i + length(from))
+          }
+          return out s
+        }
+        function unentity(s) {
+          s = replace_all(s, "&lt;", "<"); s = replace_all(s, "&gt;", ">")
+          s = replace_all(s, "&quot;", QT); s = replace_all(s, "&apos;", AP)
+          s = replace_all(s, "&#39;", AP)
+          return replace_all(s, "&amp;", "&")
+        }
+        # Octal escapes for printf %b. A literal backslash is escaped too, so
+        # every backslash printf sees is one this function wrote.
+        function decode(s,   out, i, c, h, d) {
+          out = ""
+          for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == "%") {
+              h = tolower(substr(s, i + 1, 2))
+              if (length(h) < 2 || index(HEX, substr(h, 1, 1)) == 0 \
+                  || index(HEX, substr(h, 2, 1)) == 0) return ""
+              d = (index(HEX, substr(h, 1, 1)) - 1) * 16 + index(HEX, substr(h, 2, 1)) - 1
+              if (d < 32 || d == 47 || d == 127) return ""
+              out = out BS sprintf("0%03o", d)
+              i += 2
+            } else if (c == BS) {
+              out = out BS "0134"
+            } else if (c == TAB) {
+              return ""
+            } else {
+              out = out c
+            }
+          }
+          return out
+        }
         { buf = buf $0 }
         END {
           n = split(buf, part, "</[a-zA-Z0-9]*:*response>")
+          m = 0; least = -1
           for (i = 1; i <= n; i++) {
-            href = field(part[i], "href")
+            href = unentity(field(part[i], "href"))
             if (href == "") continue
-            etag = field(part[i], "getetag")
-            gsub("&quot;", "", etag)
-            gsub(QT, "", etag)
-            isdir = (part[i] ~ "<[a-zA-Z0-9]*:*collection[ ]*/>") ? 1 : 0
-            if (substr(href, 1, length(prefix)) != prefix) continue
-            rest = substr(href, length(prefix) + 1)
-            sub("/$", "", rest)
-            if (rest == "") continue
-            if (index(rest, "/") > 0) continue
-            printf "%d\t%s\t%s\t%s\n", isdir, rest, etag, urldecode(rest)
+            sub("^[a-zA-Z]+://[^/]*", "", href)
+            sub("/+$", "", href)
+            k = split(href, seg, "/")
+            tag = field(part[i], "getetag")
+            tag = replace_all(replace_all(tag, "&quot;", ""), QT, "")
+            tag = replace_all(tag, BS, "")
+            m++
+            DIR[m] = (part[i] ~ "<[a-zA-Z0-9]*:*collection[ ]*/>") ? 1 : 0
+            SEGS[m] = k; NAME[m] = seg[k]; TAG[m] = tag
+            if (least < 0 || k < least) least = k
           }
+          if (m == 0) exit 0
+          print "ok"
+          for (i = 1; i <= m; i++)
+            if (SEGS[i] == least + 1)
+              print DIR[i] TAB decode(NAME[i]) TAB TAG[i]
         }
-      '
+      ')" || true
+  [ -n "$_pc" ] || return 0
+  printf '%b\n' "$_pc"
 }
 
-# Fold what was just seen into what was remembered, keeping entries for folders
-# this run had no reason to visit. Replacing the file outright would make every
-# unvisited folder look new next time, which is the opposite of the point.
-merge_dirs() {   # $1 = seen file, $2 = store
-  [ -s "$1" ] || return 0
-  _tmp="$2.new"
-  awk -F "$TAB" '
-    NR == FNR { fresh[$1] = $0; next }
-    !($1 in fresh) { print }
-    END { for (k in fresh) print fresh[k] }
-  ' "$1" "$2" > "$_tmp" 2>/dev/null && mv "$_tmp" "$2"
-  rm -f "$_tmp"
-}
+# Everything below turns "what changed" into entries, one per line:
+#
+#   T<tab>folder   the folder and everything below it
+#   F<tab>folder   only the files directly inside the folder
+#   E<tab>path     one item by name, whether file or folder
+#
+# emit_rules turns those into the filter. Paths are relative to the pair root,
+# with no leading or trailing slash; the root itself is the empty path.
 
-# Filter lines limiting a run to the folders that changed, or nothing at all
-# when that cannot be worked out - in which case the caller does the full scan
-# it would have done anyway.
-changed_filter() {   # $1 = label, $2 = pair root below the WebDAV root
-  [ "$PROTOCOL" = "webdav" ] || return 1
-  [ "$CHANGE_DEPTH" -gt 0 ] || return 1
-  command -v curl >/dev/null 2>&1 || return 1
-  # An include list is already a whitelist. Combining two is a good way to
-  # sync the wrong thing, so the descent stands aside.
-  [ -z "$(clean_list "$INCLUDE_DIRS")" ] || return 1
-
+# What changed on the server. The check walks down from the pair root, one
+# level at a time, into the folders whose etag moved, as far as "How deep to
+# look for changes" allows. A folder that was there last time and is not now
+# is named, so its counterpart on this side is compared too.
+#
+# What the server said is not written into the folder record here. It is
+# staged, and only folded in once the pair has actually synced - recording it
+# up front made a run that failed partway forget what it had found.
+#
+# Prints nothing and returns non-zero, with the reason in WHY_FILE, when it
+# cannot give an answer worth having.
+server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
   _known="$(pair_dirs "$1")"
-  [ -s "$_known" ] || return 1
-
-  _seen="/tmp/media-sync.seen.$"
-  _inc="/tmp/media-sync.inc.$"
-  _level="/tmp/media-sync.level.$"
-  _next="/tmp/media-sync.next.$"
-  : > "$_seen"; : > "$_inc"; : > "$_next"
-  printf '\n' > "$_level"
-
-  _depth="$CHANGE_DEPTH"
-  while [ "$_depth" -gt 0 ] && [ -s "$_level" ]; do
-    : > "$_next"
-    while IFS= read -r _p; do
-      _kids="$(propfind_children "$2$_p")"
-      if [ -z "$_kids" ]; then
-        printf -- '+ /%s**\n' "$_p" >> "$_inc"
-        continue
-      fi
-
-      # This folder's own tag moved, and a file sitting directly in it may be
-      # the reason.
-      printf -- '+ /%s*\n' "$_p" >> "$_inc"
-
-      # A child that was remembered and is no longer listed has been removed.
-      # Take the subtree rather than work out which one it was.
-      _before="$(awk -F "$TAB" -v p="$_p" '
-        substr($1, 1, length(p)) == p && index(substr($1, length(p) + 1), "/") == 0 { c++ }
-        END { print c + 0 }' "$_known")"
-      _nowc="$(printf '%s\n' "$_kids" | wc -l | tr -d ' ')"
-      if [ "$_before" -gt "$_nowc" ]; then
-        printf -- '+ /%s**\n' "$_p" >> "$_inc"
-        continue
-      fi
-
-      printf '%s\n' "$_kids" | while IFS="$TAB" read -r _isdir _raw _tag _name; do
-        [ -n "$_raw" ] || continue
-        _path="$_p$_raw"
-        printf '%s\t%s\n' "$_path" "$_tag" >> "$_seen"
-        [ "$_isdir" = "1" ] || continue
-
-        _was="$(awk -F "$TAB" -v k="$_path" '$1 == k { print $2; exit }' "$_known")"
-        [ "$_was" = "$_tag" ] && continue
-
-        if [ "$_depth" -gt 1 ] && [ -n "$_name" ]; then
-          printf '%s%s/\n' "$_p" "$_name" >> "$_next"
-        else
-          printf -- '+ /%s%s/**\n' "$_p" "${_name:-$_raw}" >> "$_inc"
-        fi
-      done
-    done < "$_level"
-    mv "$_next" "$_level"
-    _depth=$(( _depth - 1 ))
-  done
-
-  # Whatever the descent still held when it ran out of depth.
-  while IFS= read -r _p; do
-    [ -n "$_p" ] || continue
-    printf -- '+ /%s**\n' "$_p" >> "$_inc"
-  done < "$_level"
-
-  rm -f "$_level" "$_next"
-
-  if [ ! -s "$_inc" ]; then
-    rm -f "$_inc" "$_seen"
+  if [ ! -s "$_known" ]; then
+    why "there is no record of the server's folders yet"
     return 1
   fi
 
-  # Every folder on the way to an included one has to be traversable.
-  awk '
-    {
-      print
-      if (substr($0, 1, 3) != "+ /") next
-      path = substr($0, 4)
-      n = split(path, seg, "/")
-      acc = ""
-      for (i = 1; i < n; i++) {
-        if (seg[i] == "") continue
-        acc = acc seg[i] "/"
-        print "+ /" acc
-      }
-    }
-  ' "$_inc" | sort -u
+  _lvl="/tmp/media-sync.level.$$"
+  _nxt="/tmp/media-sync.next.$$"
+  _kids="/tmp/media-sync.kids.$$"
+  printf '\n' > "$_lvl"
 
-  merge_dirs "$_seen" "$_known"
-  rm -f "$_inc" "$_seen"
+  _depth="$CHANGE_DEPTH"
+  while [ "$_depth" -gt 0 ] && [ -s "$_lvl" ]; do
+    : > "$_nxt"
+    while IFS= read -r _p; do
+      propfind_children "$2$_p" > "$_kids"
+      if [ "$(head -n 1 "$_kids")" != "ok" ]; then
+        if [ -z "$_p" ]; then
+          rm -f "$_lvl" "$_nxt" "$_kids"
+          why "the server did not answer the change check"
+          return 1
+        fi
+        # This folder cannot be looked into, so all of it is compared.
+        printf 'T\t%s\n' "${_p%/}"
+        continue
+      fi
+
+      sed 1d "$_kids" | P="$_p" STORE="$_known" SEEN="$SEEN_FILE" GONE="$GONE_FILE" \
+          NEXT="$_nxt" awk -F "$TAB" -v depth="$_depth" '
+        BEGIN {
+          OFS = FS
+          p = ENVIRON["P"]
+          seen = ENVIRON["SEEN"]; gone = ENVIRON["GONE"]; nxt = ENVIRON["NEXT"]
+          here = p; sub("/$", "", here)
+          while ((getline line < ENVIRON["STORE"]) > 0) {
+            split(line, f, FS)
+            if (substr(f[1], 1, length(p)) != p) continue
+            rest = substr(f[1], length(p) + 1)
+            if (rest !~ "^[^/]+/$") continue
+            was[rest] = f[2]
+          }
+          close(ENVIRON["STORE"])
+          # The folder is here because its tag moved, and a file sitting
+          # directly in it may be the reason.
+          print "F", here
+        }
+        $1 != 1 { next }
+        $2 == "" { unreadable = 1; next }
+        {
+          key = $2 "/"
+          now[key] = 1
+          print p key, $3 >> seen
+          if ((key in was) && was[key] == $3) next
+          if (depth > 1) print p key >> nxt
+          else print "T", p $2
+        }
+        END {
+          # A name that could not be read safely cannot be named in a rule,
+          # so the whole folder holding it is compared instead.
+          if (unreadable) print "T", here
+          for (k in was) {
+            if (k in now) continue
+            print p k >> gone
+            g = k; sub("/$", "", g)
+            print "E", p g
+          }
+        }
+      '
+    done < "$_lvl"
+    mv "$_nxt" "$_lvl"
+    _depth=$(( _depth - 1 ))
+  done
+
+  # Whatever the walk still held when it ran out of depth.
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    printf 'T\t%s\n' "${_p%/}"
+  done < "$_lvl"
+
+  rm -f "$_lvl" "$_nxt" "$_kids"
   return 0
 }
 
-# Remember the top level of a pair, so a later run has something to compare
-# against. Deeper levels fill in as the descent visits them; until they do they
-# read as changed, which costs a wider sync and never a missed one.
-seed_pair_dirs() {   # $1 = label, $2 = pair root
-  [ "$PROTOCOL" = "webdav" ] || return 0
-  [ "$CHANGE_DEPTH" -gt 0 ] || return 0
-  command -v curl >/dev/null 2>&1 || return 0
+# Before a full comparison, note what the server's top level looks like, so
+# the record written afterwards gives the next run something to compare with.
+stage_root_level() {   # $1 = pair root below the WebDAV root
+  [ "$MODE" = "sync" ] || return 0
+  recording_on || return 0
+  _kids="/tmp/media-sync.kids.$$"
+  propfind_children "$1" > "$_kids"
+  if [ "$(head -n 1 "$_kids")" = "ok" ]; then
+    : > "$SEEN_FILE"
+    sed 1d "$_kids" | awk -F "$TAB" -v OFS="$TAB" '$1 == 1 && $2 != "" { print $2 "/", $3 }' \
+      >> "$SEEN_FILE"
+    STORE_FRESH=1
+  fi
+  rm -f "$_kids"
+}
 
-  _kids="$(propfind_children "$2")"
-  [ -n "$_kids" ] || return 0
-  _seed="/tmp/media-sync.seed.$"
-  printf '%s\n' "$_kids" | awk -F "$TAB" '$2 != "" { print $2 "\t" $3 }' > "$_seed"
-  mkdir -p "$STATE_DIR"
-  _store="$(pair_dirs "$1")"
-  [ -f "$_store" ] || : > "$_store"
-  merge_dirs "$_seed" "$_store"
-  rm -f "$_seed"
+# What changed in the local half since the stamp: the folder each change sits
+# in, as a whole. Deleting a file moves the folder holding it, deleting a
+# folder moves its parent, and changing a file in place moves only the file -
+# taking the folder covers all three.
+#
+# The pair folder itself is the exception, because the whole of it is
+# everything. When it moved, what came and went at the top is worked out by
+# name, against the list taken when the stamp was written, and only those
+# names are compared. Until now this either gave up and compared everything,
+# or - when a run had other changes as well - missed a top-level folder that
+# had been deleted here, so its deletion was never offered.
+local_entries() {   # $1 = stamp file, $2 = local path, $3 = top-level names then
+  _lfd="/tmp/media-sync.lfd.$$"
+  _lff="/tmp/media-sync.lff.$$"
+  if ! find "$2" -newer "$1" -type d -print > "$_lfd" 2>/dev/null \
+     || ! find "$2" -newer "$1" ! -type d -print > "$_lff" 2>/dev/null; then
+    rm -f "$_lfd" "$_lff"
+    why "the local folder could not be read completely"
+    return 1
+  fi
+
+  _lfo="$(
+    { cat "$_lfd"; sed 's|/[^/]*$||' "$_lff"; } | sort -u | BASE="${2%/}" awk '
+      BEGIN { base = ENVIRON["BASE"]; TAB = sprintf("%c", 9) }
+      $0 == base || $0 == base "/" { root = 1; next }
+      substr($0, 1, length(base) + 1) != base "/" { next }
+      {
+        rel = substr($0, length(base) + 2)
+        sub("/+$", "", rel)
+        if (rel != "") print "T" TAB rel
+      }
+      END { if (root) print "ROOT" }
+    '
+  )"
+  rm -f "$_lfd" "$_lff"
+
+  case "$_lfo" in
+    ROOT|*"
+ROOT")
+      if [ ! -f "$3" ]; then
+        why "something was added or removed directly in $2, and what it held before is not on record"
+        return 1
+      fi
+      _lfn="/tmp/media-sync.lfn.$$"
+      if ! top_names "$2" > "$_lfn"; then
+        rm -f "$_lfn"
+        why "the local folder could not be read completely"
+        return 1
+      fi
+      # Names on one list and not the other came or went since then.
+      awk -v OFS="$TAB" '
+        NR == FNR { was[$0] = 1; next }
+        { now[$0] = 1 }
+        END {
+          for (k in was) if (!(k in now)) print "E", k
+          for (k in now) if (!(k in was)) print "E", k
+        }
+      ' "$3" "$_lfn"
+      rm -f "$_lfn"
+      ;;
+  esac
+  printf '%s\n' "$_lfo" | grep -v '^ROOT$' || true
+}
+
+# The items still waiting for a decision in this pair, for the directions this
+# run compares. They are looked at again on every narrowed run, so the review
+# stays exactly as current as it was when every run compared everything.
+pending_entries() {   # $1 = pair name
+  [ -s "$PREV_PENDING" ] || return 0
+  awk -F "$TAB" -v OFS="$TAB" -v a="$1 pull" -v b="$1 push" \
+      -v pull="$DO_PULL" -v push="$DO_PUSH" '
+    ($1 == a && pull == 1) || ($1 == b && push == 1) { print "E", $3 }
+  ' "$PREV_PENDING"
+}
+
+# Items that did not go through last time.
+retry_entries() {   # $1 = pair name
+  [ -s "$(pair_retry "$1")" ] || return 0
+  awk -v OFS="$TAB" '$0 != "" { print "E", $0 }' "$(pair_retry "$1")"
+}
+
+# Most folders worth naming. Past this the entries are rolled up to their
+# parent folders, a level at a time, until they fit.
+MAX_NARROW_DIRS="${MAX_NARROW_DIRS:-200}"
+
+# Make entry paths safe to put in a filter rule. Characters a filter reads as
+# wildcards are escaped. Anything outside plain ASCII becomes a wildcard
+# itself: the server and the local disk do not always store a name in the same
+# Unicode form - Nextcloud's external storage is known not to - and a rule
+# that matched only one of the two would quietly leave the other out of the
+# comparison. A wildcard can only ever take in a little more.
+#
+# Done on the bytes, from od, because awk implementations disagree about what
+# a character is once it is not ASCII.
+rule_safe() {   # entries on stdin
+  od -An -v -tx1 | awk '
+    BEGIN { HEX = "0123456789abcdef"; BS = sprintf("%c", 92); line = ""; high = 0 }
+    {
+      for (i = 1; i <= NF; i++) {
+        h = tolower($i)
+        d = (index(HEX, substr(h, 1, 1)) - 1) * 16 + index(HEX, substr(h, 2, 1)) - 1
+        if (d == 10) { print line; line = ""; high = 0; continue }
+        if (d >= 128) { if (!high) line = line "*"; high = 1; continue }
+        high = 0
+        c = sprintf("%c", d)
+        if (index("*?[]{}" BS, c) > 0) line = line BS
+        line = line c
+      }
+    }
+    END { if (line != "") print line }
+  '
+}
+
+# Turn entries into the include rules that narrow a comparison. Returns 2 when
+# an entry covers the whole pair, and 3 when even the top level holds more
+# folders than are worth naming; the caller compares everything then.
+emit_rules() {   # $1 = file of entries
+  rule_safe < "$1" > "$1.safe"
+  _er=0
+  awk -F "$TAB" -v cap="$MAX_NARROW_DIRS" '
+    function depth(p,   a) { return (p == "") ? 0 : split(p, a, "/") }
+    function prefix(p, d,   a, n, i, out) {
+      n = split(p, a, "/")
+      out = a[1]
+      for (i = 2; i <= d && i <= n; i++) out = out "/" a[i]
+      return out
+    }
+    function parent(p) { return match(p, "/[^/]*$") ? substr(p, 1, RSTART - 1) : "" }
+    {
+      k = $1; p = $2
+      sub("^/+", "", p); sub("/+$", "", p)
+      if (k == "T" && p == "") whole = 1
+      if (k == "F" && p == "") next
+      if (k != "T" && k != "F" && k != "E") next
+      n++; K[n] = k; P[n] = p
+    }
+    END {
+      if (whole) exit 2
+      deepest = 0
+      for (i = 1; i <= n; i++) if (depth(P[i]) > deepest) deepest = depth(P[i])
+      for (d = deepest; ; d--) {
+        split("", seen); split("", tree); m = 0
+        for (i = 1; i <= n; i++) {
+          k = K[i]; p = P[i]
+          if (depth(p) > d) { p = prefix(p, d); k = "T" }
+          if ((k SUBSEP p) in seen) continue
+          seen[k, p] = 1
+          m++; MK[m] = k; MP[m] = p
+          if (k == "T") tree[p] = 1
+        }
+        # Anything inside a folder that is already taken whole adds nothing.
+        count = 0
+        for (i = 1; i <= m; i++) {
+          inside = (MK[i] != "T" && (MP[i] in tree))
+          q = MP[i]
+          while (!inside && q != "") {
+            q = parent(q)
+            if (q != "" && (q in tree)) inside = 1
+          }
+          KEEP[i] = !inside
+          if (!inside) count++
+        }
+        if (count <= cap || d <= 1) break
+      }
+      if (count > cap) exit 3
+      print "+ /*"
+      for (i = 1; i <= m; i++) {
+        if (!KEEP[i]) continue
+        k = MK[i]; p = MP[i]
+        if (k == "T")      { print "+ /" p "/"; print "+ /" p "/**" }
+        else if (k == "F") { print "+ /" p "/"; print "+ /" p "/*" }
+        else               { print "+ /" p; print "+ /" p "/"; print "+ /" p "/**" }
+        # Everything on the way to it has to stay traversable.
+        s = split(p, seg, "/")
+        acc = ""
+        for (j = 1; j < s; j++) {
+          acc = acc seg[j] "/"
+          print "+ /" acc
+        }
+      }
+    }
+  ' "$1.safe" > "$1.rules" || _er=$?
+  rm -f "$1.safe"
+  if [ "$_er" -ne 0 ]; then
+    rm -f "$1.rules"
+    return "$_er"
+  fi
+  sort -u "$1.rules"
+  rm -f "$1.rules"
+}
+
+# Work out what a pair has to compare: what changed here, what changed on the
+# server, what is still waiting for a decision, and what did not go through
+# last time. Prints the include rules and leaves a summary in WHY_FILE;
+# returns non-zero with the reason there instead when only the whole pair
+# will do.
+narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
+  _stamp="$(pair_stamp "$1")"
+  if [ ! -f "$_stamp" ]; then
+    why "there is no record of an earlier sync to compare against yet"
+    return 1
+  fi
+  if [ -n "$(clean_list "$INCLUDE_DIRS")" ]; then
+    # An include list is already a whitelist, and two of them combined is a
+    # good way to sync the wrong thing.
+    why "the include list is in use"
+    return 1
+  fi
+  if [ "$CHANGE_DEPTH" -le 0 ]; then
+    why "How deep to look for changes is set to 0"
+    return 1
+  fi
+  if [ -z "$PAIR_ETAG" ]; then
+    why "the server did not answer the change check"
+    return 1
+  fi
+
+  _ent="/tmp/media-sync.entries.$$"
+  : > "$_ent"
+  _here=0; _there=0; _wait=0; _again=0
+
+  if local_changed "$_stamp" "$3"; then
+    local_entries "$_stamp" "$3" "$(pair_top "$1")" > "$_ent.part" \
+      || { rm -f "$_ent" "$_ent.part"; return 1; }
+    _here="$(grep -c . "$_ent.part" || true)"
+    cat "$_ent.part" >> "$_ent"
+  fi
+
+  if [ "$PAIR_ETAG" != "$(cat "$_stamp" 2>/dev/null)" ]; then
+    server_entries "$1" "$2" > "$_ent.part" \
+      || { rm -f "$_ent" "$_ent.part"; return 1; }
+    # A change moves the tag of every folder above it as well, so only the
+    # deepest are counted: one new file three folders down is one change.
+    _there="$(awk -F "$TAB" '
+      $1 == "F" && $2 == "" { next }
+      { p[++n] = $2 }
+      END {
+        c = 0
+        for (i = 1; i <= n; i++) {
+          below = 0
+          for (j = 1; j <= n; j++)
+            if (j != i && substr(p[j], 1, length(p[i]) + 1) == p[i] "/") { below = 1; break }
+          if (!below) c++
+        }
+        print c
+      }
+    ' "$_ent.part")"
+    cat "$_ent.part" >> "$_ent"
+  fi
+
+  pending_entries "$1" > "$_ent.part"
+  _wait="$(grep -c . "$_ent.part" || true)"
+  cat "$_ent.part" >> "$_ent"
+
+  retry_entries "$1" > "$_ent.part"
+  _again="$(grep -c . "$_ent.part" || true)"
+  cat "$_ent.part" >> "$_ent"
+  rm -f "$_ent.part"
+
+  _nr=0
+  emit_rules "$_ent" || _nr=$?
+  rm -f "$_ent"
+  case "$_nr" in
+    0) ;;
+    2) why "a change covers the whole pair"; return 1 ;;
+    3) why "more than $MAX_NARROW_DIRS folders at the top of the pair changed"; return 1 ;;
+    *) why "the change check could not be completed"; return 1 ;;
+  esac
+
+  _sum=""
+  [ "$_here" -gt 0 ]  && _sum="$_here folder(s) changed here"
+  [ "$_there" -gt 0 ] && _sum="${_sum:+$_sum, }$_there on the server"
+  [ "$_wait" -gt 0 ]  && _sum="${_sum:+$_sum, }$_wait item(s) waiting for a decision"
+  [ "$_again" -gt 0 ] && _sum="${_sum:+$_sum, }$_again that did not go through last time"
+  why "${_sum:-only the top of the pair changed}"
+  return 0
 }
 
 # ---- applying review decisions ---------------------------------------------
@@ -1956,6 +2398,9 @@ while IFS='|' read -r name rsub lloc pair_excl; do
 
   build_filter "$pair_excl"
   [ "$MODE" = "sync" ] && mkdir -p "$lpath"
+  : > "$HOLD_FILE"
+  : > "$RETRY_FILE"
+  snapshot_pair "$rpath" "$lpath"
 
   # Deletions are resolved per direction *before* the merge: once both sides
   # have been merged, nothing looks deleted any more.
@@ -1964,41 +2409,43 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     _when="$(stamp_time "$(pair_stamp "$name")" || true)"
     log "[$name] nothing has changed on either side since the last sync${_when:+ at $_when} - skipped"
     log "      the server tag is unchanged and nothing under $lpath is newer than then"
+    carry_pending "$name pull"
+    carry_pending "$name push"
     continue
   fi
 
-  # Something changed. Work out how much of the tree that actually covers, so
-  # the comparison is limited to it rather than to everything.
-  #
-  # Both sides have to be accounted for. The server-side descent follows
-  # folders whose tag moved there, and a change made here moves nothing there,
-  # so narrowing by that alone would leave out the very folder that changed on
-  # this side. The two answers are added together, and if either side cannot
-  # give one the pair is compared in full.
-  _narrow=""
-  if local_changed "$(pair_stamp "$name")" "$lpath"; then
-    if _lf="$(local_filter "$(pair_stamp "$name")" "$lpath")" && [ -n "$_lf" ] \
-       && _rf="$(changed_filter "$name" "$rpath")" && [ -n "$_rf" ]; then
-      _narrow="$(printf '%s\n%s\n' "$_rf" "$_lf" | sort -u)"
-      _here="$(printf '%s\n' "$_lf" | grep -c -- '/[*][*]$' || true)"
-      _there="$(printf '%s\n' "$_rf" | grep -c -- '/[*][*]$' || true)"
-      log "[$name] $_here folder(s) changed here and $_there on the server - comparing only those"
+  # Something changed. Work out how much of the tree that covers, so the
+  # comparison is limited to it rather than to everything: what moved on
+  # either side, what is still waiting for a decision, and what did not go
+  # through last time. When that cannot be worked out the whole pair is
+  # compared, and the log says why.
+  if recording_on && [ "$FULL" -eq 0 ]; then
+    if narrow_pair "$name" "$rpath" "$lpath" > "$NARROW_FILE"; then
+      log "[$name] comparing only what changed: $(cat "$WHY_FILE")"
+      cat "$NARROW_FILE" >> "$FILTER_FILE"
+      printf -- '- **\n' >> "$FILTER_FILE"
     else
-      log "[$name] this side has changed too widely to narrow - comparing the whole pair"
+      log "[$name] comparing the whole pair - $(cat "$WHY_FILE")"
+      stage_root_level "$rpath"
     fi
-  elif _rf="$(changed_filter "$name" "$rpath")" && [ -n "$_rf" ]; then
-    _narrow="$_rf"
-    _there="$(printf '%s\n' "$_rf" | grep -c -- '/[*][*]$' || true)"
-    log "[$name] $_there folder(s) changed on the server and nothing here - comparing only those"
+  elif [ "$PROTOCOL" = "webdav" ]; then
+    if [ "$FULL" -eq 1 ]; then
+      log "[$name] comparing the whole pair - a full comparison was asked for"
+      stage_root_level "$rpath"
+    fi
   fi
-  if [ -n "$_narrow" ]; then
-    printf '%s\n' "$_narrow" >> "$FILTER_FILE"
-    printf -- '- **\n' >> "$FILTER_FILE"
+
+  # A direction this run does not sync cannot answer for the items waiting on
+  # it. They are kept in the review and held back from the direction that
+  # does run - otherwise a pull would copy back the very files whose deletion
+  # here the review is asking about, and drop the question with them.
+  if [ "$CHECK_DELETES" -eq 1 ]; then
+    [ "$DO_PULL" -eq 1 ] || carry_pending "$name pull"
+    [ "$DO_PUSH" -eq 1 ] || carry_pending "$name push"
   fi
 
   # Every scan runs before any transfer, so that what one direction is about
   # to ask about is not quietly put back by the other. See scan_one_way.
-  : > "$HOLD_FILE"
   _pull_del=""; _push_del=""
   if [ "$DO_PULL" -eq 1 ]; then scan_one_way "$name pull" "$remote" "$lpath"; _pull_del="$DEL_OPT"; fi
   if [ "$DO_PUSH" -eq 1 ]; then scan_one_way "$name push" "$lpath"  "$remote"; _push_del="$DEL_OPT"; fi
@@ -2007,15 +2454,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   if [ "$DO_PULL" -eq 1 ]; then transfer_one_way "$name pull" "$remote" "$lpath" "$_pull_del"; fi
   if [ "$DO_PUSH" -eq 1 ]; then transfer_one_way "$name push" "$lpath"  "$remote" "$_push_del"; fi
 
-  # A pair still holding items the review has not answered for has not settled,
-  # so it must not be stamped as done: the next run would see two quiet sides,
-  # skip the pair, and the report would never be raised again. Clearing the
-  # stamp also undoes one left behind by an earlier run in that state.
-  if [ -s "$HOLD_FILE" ]; then
-    rm -f "$(pair_stamp "$name")" 2>/dev/null || true
-  else
-    record_pair_state "$name" "$rpath"
-  fi
+  record_pair_state "$name"
 done <<EOF
 $SYNC_PAIRS
 EOF

@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.5.0
+
+Runs over WebDAV compare what changed instead of everything, including while
+items are waiting in the review.
+
+- **An open review no longer forces a full comparison.** A pair holding items
+  that waited for a decision used to throw away its record of the last sync,
+  so every later run compared the whole pair until the review was empty. In
+  both directions every new file waits there first, so for a library growing
+  on both sides that was nearly every run, around the clock. Waiting items are
+  now carried from one run to the next - still in the review, still held - and
+  a quiet pair is skipped after one request.
+- **One-direction runs keep the other direction's open items.** A pull used to
+  copy back files whose deletion on this side the review was asking about, and
+  drop the question with them. They now stay where they are and in the review.
+- **Changes in the pair folder itself are handled by name.** The names at the
+  top are compared with the ones on record, and only what came or went is
+  compared, instead of everything.
+- **Narrowed runs no longer miss things.** A top-level folder deleted here
+  alongside another change, changes inside server folders with umlauts or
+  other non-ASCII names, and a server folder removed while another was added
+  could all go unnoticed until a full comparison. Folder names with spaces can
+  now be followed down the tree. A folder deleted on the server is dropped
+  from the record instead of making every later run compare the whole pair.
+- **Nothing is recorded as settled before it is.** What the server reported
+  is kept back until the pair has synced, the record carries the time the
+  pair started, and items that failed to transfer are tried again on the next
+  run instead of waiting for something nearby to change.
+- **Folder times are left alone.** rclone stamped every folder above a file
+  it copied with a new time, so one photo pulled in four levels down made the
+  next run compare that whole branch again - and on the server each folder
+  touched was a request of its own. A run that copies files now leads the next
+  one to look once at the folders that received them, and nothing more.
+- **`--full` is a full comparison again**, and starts the records afresh.
+- **The log says why** whenever a pair is compared in full, and an unchanged
+  list of waiting items is reported in one line instead of in full every run.
+- **`deletions.txt` stops growing without bound.** It is appended to only
+  when a list changes, and trimmed to its most recent part past 5 MB.
+- Past two hundred changed folders the comparison rolls up to their parents
+  rather than giving up.
+
+The first run after updating compares every pair in full once, since records
+from earlier versions are retired.
+
 ## 2.4.0
 
 The state file now carries what a run moved, so an automation can report it.
