@@ -42,7 +42,9 @@ adds buttons, status and the deletion confirmation to Home Assistant.
 Full details in [the app documentation](media_sync/DOCS.md).
 
 Then install the [integration](https://github.com/mkerstner/media-sync-integration)
-to drive it from Home Assistant.
+from the Home Assistant **Marketplace** to drive it from Home Assistant: **Settings
+→ Marketplace → Add from link**, enter `mkerstner/media-sync-integration`, and
+install **Media Sync**. The Marketplace replaced HACS in Home Assistant 2026.11.
 
 ## Starting a sync
 

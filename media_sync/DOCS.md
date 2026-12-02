@@ -76,7 +76,9 @@ That is a real difference from SSH, and worth knowing before you choose it.
 4. Give that public key to your remote server, so it will let Home Assistant in
    without a password. On most servers you append it to `~/.ssh/authorized_keys`.
 5. Fill in the settings below, then install the **Media Sync** integration to
-   get buttons, status and the deletion confirmation.
+   get buttons, status and the deletion confirmation. It comes from the
+   Marketplace: **Settings → Marketplace → Add from link**, enter
+   `mkerstner/media-sync-integration`, and install **Media Sync**.
 
 ## Connecting to Nextcloud, or any WebDAV share
 
