@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.5.1
+
+- **Decisions can name a single file.** A review decision used to name a folder
+  and take every candidate inside it. It can now also name one file, so the
+  integration's review (from 1.9.0) can let you choose file by file. Folder
+  decisions work exactly as before.
+- **The Log tab says what is waiting, folder by folder.** Every run now ends
+  with the same rows the review shows - pair, folder, how many files, and on
+  which side - instead of a count per pair. When the list is the same as after
+  the run before, it says so in one line, and when a review has been emptied
+  it says that too.
+- The integration is now installed from the Home Assistant **Marketplace**,
+  which replaced HACS in 2026.11; the documentation says how.
+
 ## 2.5.0
 
 Runs over WebDAV compare what changed instead of everything, including while

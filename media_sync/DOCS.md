@@ -563,6 +563,23 @@ recorded candidates inside it and nothing else - a folder holding two
 candidates usually holds hundreds of correctly synced files, and those are
 never touched.
 
+From 2.5.1 a decision can also name a single file, so the review can open a
+folder and let you choose file by file. A folder and the files in it can be
+decided differently in the same review.
+
+The same rows close every run in the **Log** tab, so what is waiting can be
+read there as well:
+
+```
+8 item(s) exist on one side only and were left alone:
+      Documents push - Private/Berliner Ring 38: 5 files, on the server only
+      Media pull - Matthias Handy Uploads/2026/10: 3 files, on Home Assistant only
+Decide on them under Settings > Repairs in Home Assistant.
+```
+
+When nothing has changed since the run before, that is said in one line
+instead of repeating the list.
+
 ### While a decision is outstanding
 
 A candidate is left out of the transfer entirely until you answer for it.

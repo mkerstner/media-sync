@@ -359,25 +359,17 @@ changes_json() {
   ' "$CHANGES_FILE"
 }
 
-pending_json() {
-  [ -s "$PENDING_FILE" ] || { printf '\n\n'; return 0; }
-  awk -v MAX="$MAX_GROUPS" -v LEGACY_MAX=200 -v EX=2 '
-    BEGIN {
-      FS = sprintf("%c", 9); BS = sprintf("%c", 92); QT = sprintf("%c", 34)
-      SEP = sprintf("%c", 31)
-    }
-
-    function esc(s,   out, i, c) {
-      out = ""
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == BS || c == QT) out = out BS c
-        else out = out c
-      }
-      return out
-    }
-
-    function q(s) { return QT esc(s) QT }
+# The review's folder rows, one per line, tab-separated:
+#
+#   label, side, folder, count, up to two example names joined by \037
+#
+# Grouped by directory at the deepest level that still fits MAX_GROUPS. Both
+# the state file and the end-of-run summary in the log are built from this,
+# so the log names exactly the rows the review shows.
+pending_groups() {
+  [ -s "$PENDING_FILE" ] || return 0
+  awk -v MAX="$MAX_GROUPS" -v EX=2 '
+    BEGIN { FS = sprintf("%c", 9); OFS = FS; SEP = sprintf("%c", 31) }
 
     function key(p, d,   parts, m, i, out) {
       m = split(p, parts, "/")
@@ -391,18 +383,8 @@ pending_json() {
     { label[NR] = $1; side[NR] = $2; path[NR] = $3; n = NR }
 
     END {
-      if (n == 0) { print ""; print ""; exit 0 }
+      if (n == 0) exit 0
       if (MAX == 0) MAX = 40
-
-      # Older integrations read a flat "label: path" list. Keep feeding them
-      # one, capped, so a mismatched pair still shows something rather than
-      # silently reporting nothing pending.
-      flat = ""
-      for (i = 1; i <= n && i <= LEGACY_MAX; i++) {
-        if (i > 1) flat = flat ","
-        flat = flat q(label[i] ": " path[i])
-      }
-      print flat
 
       for (d = 6; d >= 1; d--) {
         delete seen
@@ -428,26 +410,69 @@ pending_json() {
         }
       }
 
-      out = ""
       for (i = 1; i <= seq; i++) {
         split(klist[i], f, SUBSEP)
-        one = "{" q("label") ":" q(f[1])
-        one = one "," q("side") ":" q(f[2])
-        one = one "," q("folder") ":" q(f[3])
-        one = one "," q("count") ":" count[klist[i]]
-        one = one "," q("examples") ":["
-        m = split(ex[klist[i]], e, SEP)
-        for (j = 1; j <= m; j++) {
-          if (j > 1) one = one ","
-          one = one q(e[j])
-        }
-        one = one "]}"
-        if (i > 1) out = out ","
-        out = out one
+        print f[1], f[2], f[3], count[klist[i]], ex[klist[i]]
       }
-      print out
     }
   ' "$PENDING_FILE"
+}
+
+pending_json() {
+  [ -s "$PENDING_FILE" ] || { printf '\n\n'; return 0; }
+
+  # Older integrations read a flat "label: path" list. Keep feeding them one,
+  # capped, so a mismatched pair still shows something rather than silently
+  # reporting nothing pending.
+  awk -v LEGACY_MAX=200 '
+    BEGIN { FS = sprintf("%c", 9); BS = sprintf("%c", 92); QT = sprintf("%c", 34) }
+    function esc(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == BS || c == QT) out = out BS c
+        else out = out c
+      }
+      return out
+    }
+    NR <= LEGACY_MAX {
+      if (NR > 1) flat = flat ","
+      flat = flat QT esc($1 ": " $3) QT
+    }
+    END { print flat }
+  ' "$PENDING_FILE"
+
+  pending_groups | awk '
+    BEGIN {
+      FS = sprintf("%c", 9); BS = sprintf("%c", 92); QT = sprintf("%c", 34)
+      SEP = sprintf("%c", 31)
+    }
+    function esc(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == BS || c == QT) out = out BS c
+        else out = out c
+      }
+      return out
+    }
+    function q(s) { return QT esc(s) QT }
+    {
+      one = "{" q("label") ":" q($1)
+      one = one "," q("side") ":" q($2)
+      one = one "," q("folder") ":" q($3)
+      one = one "," q("count") ":" $4
+      one = one "," q("examples") ":["
+      m = ($5 == "") ? 0 : split($5, e, SEP)
+      for (j = 1; j <= m; j++) {
+        if (j > 1) one = one ","
+        one = one q(e[j])
+      }
+      one = one "]}"
+      out = (NR > 1) ? out "," one : one
+    }
+    END { print out }
+  '
 }
 
 write_state() {   # $1 = status, $2 = error text (may be empty)
@@ -2265,12 +2290,22 @@ select_paths() {   # $1 = label, $2 = keep|delete
       }
       close(dec)
     }
-    function in_group(p, g) {
-      if (g == "(root)") return (index(p, "/") == 0)
-      return (substr(p, 1, length(g) + 1) == g "/")
-    }
+    # A decision names either a folder the review showed, which takes every
+    # candidate inside it, or one candidate by its own path, picked file by
+    # file. Looked up by the path and each folder above it, so thousands of
+    # single-file decisions cost no more than a handful of folder ones.
     $1 == label {
-      for (g in grp) if (in_group($3, g)) { print $3; next }
+      p = $3
+      if (p in grp) { print p; next }
+      if (index(p, "/") == 0) {
+        if ("(root)" in grp) print p
+        next
+      }
+      q = p
+      while (match(q, "/[^/]*$")) {
+        q = substr(q, 1, RSTART - 1)
+        if (q in grp) { print p; next }
+      }
     }
   ' "$PENDING_TSV"
 }
@@ -2470,15 +2505,33 @@ fi
 # Close every run with what was found, so the outcome is readable without
 # scrolling back through the whole run or opening the report file.
 summarise_pending() {
-  [ -s "$PENDING_FILE" ] || return 0
+  if [ ! -s "$PENDING_FILE" ]; then
+    [ -s "$PREV_PENDING" ] && [ "$MODE" = "sync" ] \
+      && log "Nothing is waiting for a decision any more"
+    return 0
+  fi
   _total="$(wc -l < "$PENDING_FILE" | tr -d ' ')"
-  log "$_total item(s) exist on one side only and were left alone:"
-  awk 'BEGIN { FS = sprintf("%c", 9) } { print $1 }' "$PENDING_FILE" | sort | uniq -c \
-    | while read -r _n _label; do
-        printf '      %s in [%s]\n' "$_n" "$_label"
-      done
-  log "Full list: $DELETE_REPORT"
-  [ "$MODE" = "sync" ] && log "Confirm or dismiss them from the repair notification in Home Assistant."
+  # An unanswered review is the same list run after run. Saying so in one
+  # line keeps the Log tab readable; the folders are listed whenever the list
+  # has changed.
+  if [ -s "$PREV_PENDING" ] \
+     && [ "$(sort "$PENDING_FILE")" = "$(sort "$PREV_PENDING")" ]; then
+    log "$_total item(s) are still waiting for a decision, the same as after the last run"
+  else
+    log "$_total item(s) exist on one side only and were left alone:"
+    # The same rows the review shows, so the two can be read side by side.
+    pending_groups | awk '
+      BEGIN { FS = sprintf("%c", 9) }
+      {
+        where = ($2 == "local") ? "on Home Assistant only" \
+              : ($2 == "remote") ? "on the server only" : "on one side only"
+        folder = ($3 == "(root)") ? "top level" : $3
+        printf "      %s - %s: %d %s, %s\n", $1, folder, $4, ($4 == 1 ? "file" : "files"), where
+      }
+    '
+    log "Full list: $DELETE_REPORT"
+  fi
+  [ "$MODE" = "sync" ] && log "Decide on them under Settings > Repairs in Home Assistant."
   true
 }
 
