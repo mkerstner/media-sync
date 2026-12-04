@@ -260,7 +260,44 @@ curl -u <user> -X PROPFIND -H "Depth: 1" -H "Content-Type: application/xml" --da
 ```
 
 `403` for the first and `207` for the second means the firewall is the cause.
-Its log names the rule; exclude that rule for the Nextcloud site.
+Its log names the rule - with Core Rule Set 4.30 it is 920340, "Content-Type
+header missing from request with non-zero Content-Length".
+
+Rather than switching that rule off for the whole site, lift it for rclone's
+folder listings only, and have their body read as XML so it is still
+inspected:
+
+```
+# Media Sync: rclone lists Nextcloud folders with an XML PROPFIND body but no
+# Content-Type header, which CRS rule 920340 refuses. For exactly those
+# requests, skip 920340 and have the body parsed as XML instead, so the WAF
+# still inspects it.
+SecRule REQUEST_METHOD "@streq PROPFIND" \
+    "id:10002,\
+    phase:1,\
+    pass,\
+    nolog,\
+    t:none,\
+    chain"
+    SecRule REQUEST_FILENAME "@beginsWith /remote.php/dav/files/" \
+        "t:none,\
+        chain"
+        SecRule &REQUEST_HEADERS:Content-Type "@eq 0" \
+            "t:none,\
+            chain"
+            SecRule REQUEST_HEADERS:User-Agent "@beginsWith rclone/" \
+                "t:none,\
+                ctl:requestBodyProcessor=XML,\
+                ctl:ruleRemoveById=920340"
+```
+
+- Load it **before** the Core Rule Set, as with any rule exclusion, and give
+  it an id that is free on your server. Loaded after it, the removal comes
+  too late and the request is still refused.
+- If the log names a different rule, put that id in the last line.
+
+To check it, repeat the first command with `-A "rclone/v1.73.1"` added: it
+should now get `207`, while the same command without it still gets `403`.
 
 ### If a WebDAV sync is slow
 

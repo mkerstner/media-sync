@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.5.4
+
+- **A ready-made exclusion for a web application firewall.** Behind ModSecurity
+  with the OWASP Core Rule Set, rclone's folder listings are refused with a
+  bare `403 Forbidden`: they carry an XML body without a `Content-Type`
+  header, which rule 920340 does not allow (Core Rule Set 4.30). The README and
+  the documentation now give a rule that lifts that one check for rclone's
+  listings only, and has their body read as XML so it is still inspected.
+  Nothing in the app itself has changed.
+
 ## 2.5.3
 
 - **Applying a review says what it came to.** A review that could not be

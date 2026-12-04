@@ -27,6 +27,48 @@ own. Point the app at that storage instead, which for SFTP is the SSH option.
 
 WebDAV is the right choice when the files really are Nextcloud's own.
 
+### Behind a web application firewall
+
+If Nextcloud sits behind ModSecurity with the OWASP Core Rule Set, the sync
+fails with a bare `403 Forbidden` while Nextcloud's own apps keep working, and
+Nextcloud's log shows nothing. rclone asks for each folder listing with a small
+XML body but no `Content-Type` header, which the Core Rule Set refuses - in
+version 4.30 with rule 920340. This exclusion lifts that one check for exactly
+those requests, and has the body read as XML so it is still inspected:
+
+```
+# Media Sync: rclone lists Nextcloud folders with an XML PROPFIND body but no
+# Content-Type header, which CRS rule 920340 refuses. For exactly those
+# requests, skip 920340 and have the body parsed as XML instead, so the WAF
+# still inspects it.
+SecRule REQUEST_METHOD "@streq PROPFIND" \
+    "id:10002,\
+    phase:1,\
+    pass,\
+    nolog,\
+    t:none,\
+    chain"
+    SecRule REQUEST_FILENAME "@beginsWith /remote.php/dav/files/" \
+        "t:none,\
+        chain"
+        SecRule &REQUEST_HEADERS:Content-Type "@eq 0" \
+            "t:none,\
+            chain"
+            SecRule REQUEST_HEADERS:User-Agent "@beginsWith rclone/" \
+                "t:none,\
+                ctl:requestBodyProcessor=XML,\
+                ctl:ruleRemoveById=920340"
+```
+
+- Load it **before** the Core Rule Set, as with any rule exclusion, and give
+  it an id that is free on your server.
+- Check the firewall's log for the id it names. Other versions of the Core
+  Rule Set may use a different rule for the same check, such as 920341.
+- Only folder listings, and only rclone's, are affected. Every other request
+  is checked as before, and requests that do send a `Content-Type` never match.
+
+The documentation shows how to confirm that the firewall is the cause.
+
 ## Running it
 
 Start a sync from a dashboard button, from an automation, or by running the
