@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.5.2
+
+A pair the server would not list is no longer taken as having nothing to do.
+
+- **A refused listing makes the pair fail, not the review.** When the server
+  refused to list a pair (for example `403 Forbidden`) the empty answer was
+  read as "nothing is missing": the review was cleared, and the pair was
+  recorded as synced, so later runs skipped it as unchanged. Such a pair is
+  now not synced that time. Its waiting items stay in the review and stay
+  held, nothing is copied either way, nothing is recorded, the next run tries
+  again, and the log says what the server answered.
+- **Retries are no longer counted as items.** rclone reports each retry of a
+  run and each root it could not list at error level. Those were counted as
+  items that "could not be transferred", so one refusal read as six failed
+  files. Only real items are counted now, each once; a root that could not be
+  listed fails the pair instead.
+- **Items in a folder that could not be read stay in the review.** They used
+  to drop out of it until the folder could be read again.
+- **The check before deleting honours the pair's own excludes.** Applying a
+  review compared the pair without them.
+- **"Nothing is waiting for a decision any more"** is only said after a run
+  that went through.
+- Over SSH, a scan that could not reach the server is treated the same way.
+- Records from 2.5.0 and 2.5.1 are retired, as they could hold a pair as
+  synced that was not. The first run compares each pair in full.
+
 ## 2.5.1
 
 - **Decisions can name a single file.** A review decision used to name a folder

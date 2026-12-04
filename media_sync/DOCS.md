@@ -220,6 +220,32 @@ Do not start renaming files over this. Nextcloud's own clients read these
 names without trouble, so the names are not the problem, and normalising them
 in bulk is a large change made on a guess.
 
+### When the server will not list a pair at all
+
+Sometimes the server answers the very first request for a pair with a refusal,
+such as `403 Forbidden`, or cannot be reached. There is then nothing to compare,
+and from 2.5.2 the pair is simply not synced that time:
+
+```
+[Documents pull] the server would not list this pair: webdav root 'Documents': error reading source root directory: couldn't list files: 403 Forbidden
+[Documents] not synced this time - the next run tries it again
+```
+
+- Nothing is copied in either direction, because without the comparison a
+  copy could put back the very files the review is asking about.
+- What was waiting in the review stays there and stays held.
+- The pair is not recorded as synced, so the next run compares it again rather
+  than skipping it as unchanged.
+- The run is reported as failed, naming the pair.
+
+Earlier versions took the empty answer at face value: the review was cleared,
+the pair was recorded as synced, and the refusal was counted as several items
+that "could not be transferred".
+
+If it happens again and again, the cause is on the server. For external
+storage, the Nextcloud log at the time of the run usually says why the storage
+could not be opened.
+
 ### If a WebDAV sync is slow
 
 WebDAV has no way to ask for a whole tree at once, so a share is listed one
@@ -448,7 +474,7 @@ you got here rather than just the run in front of you.
 Both halves write to the same file, `/config/media_sync/media-sync.log`:
 
 ```
-2026-08-21 13:36:02  action  sync (both directions) requested by Matthias
+2026-08-21 13:36:02  action  sync (both directions) requested by Alex
 2026-08-21 13:36:03  run     started
 2026-08-21 13:36:05 [Documents pull] 3 item(s) present in the destination but not the source:
       Notes/draft.md
@@ -572,8 +598,8 @@ read there as well:
 
 ```
 8 item(s) exist on one side only and were left alone:
-      Documents push - Private/Berliner Ring 38: 5 files, on the server only
-      Media pull - Matthias Handy Uploads/2026/10: 3 files, on Home Assistant only
+      Documents push - Private/Tax 2026: 5 files, on the server only
+      Media pull - Phone Uploads/2026/10: 3 files, on Home Assistant only
 Decide on them under Settings > Repairs in Home Assistant.
 ```
 

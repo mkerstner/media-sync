@@ -183,6 +183,9 @@ CHANGES_FILE="/tmp/media-sync.changes.$$"
 # The scan runs inside a command substitution and so cannot pass a variable
 # back to its caller - it leaves the folders here instead.
 UNREADABLE_FILE="/tmp/media-sync.unreadable.$$"
+# Why a scan got no answer at all - the pair could not be listed, or the
+# server not reached. Empty when the scan worked.
+SCAN_FAILED_FILE="/tmp/media-sync.scanfailed.$$"
 # Paths the review has not answered for yet. Until it does, neither side may
 # act on them. Copying one back would undo the very deletion the review is
 # asking about, and a later "delete it on the other side" would then leave the
@@ -210,6 +213,11 @@ WHY_FILE="/tmp/media-sync.why.$$"
 PAIR_ETAG=""
 PAIR_TOP_OK=0
 STORE_FRESH=0
+# Set when a pair could not be synced at all this run. It is then neither
+# transferred nor recorded as settled, and the next run tries it again.
+PAIR_FAILED=0
+# The pairs that could not be synced, for the result Home Assistant shows.
+FAILED_PAIRS=""
 # rclone announces a missing config file on every invocation. The backend is
 # configured through the environment on purpose, so there is nothing to put in
 # one - but an empty file it can find is quieter than a notice per command.
@@ -536,7 +544,7 @@ cleanup() {
   rm -f "$FILTER_FILE" "$PENDING_FILE" "$RCLONE_CONF" "$UNREADABLE_FILE" \
         "$CHANGES_FILE" \
         "$HOLD_FILE" "$FILTER_FILE.hold" \
-        "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" \
+        "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" "$SCAN_FAILED_FILE" \
         "$PAIR_MARK" "$PAIR_TOP" "$NARROW_FILE" "$WHY_FILE" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
         /tmp/media-sync.errs.$$ 2>/dev/null
@@ -606,8 +614,11 @@ if [ "$MODE" = "sync" ]; then
 
   # Records from before 2.5.0 meant something slightly different, and the bugs
   # that release fixes may have left them out of step with what is really on
-  # either side. The first run compares in full and starts them afresh.
-  rm -f "$STATE_DIR"/.pair2-* "$STATE_DIR"/.pair3-* "$STATE_DIR"/.dirs-* 2>/dev/null || true
+  # either side. Those of 2.5.0 and 2.5.1 could record a pair as synced when
+  # the server had refused to list it. The first run compares in full and
+  # starts them afresh.
+  rm -f "$STATE_DIR"/.pair2-* "$STATE_DIR"/.pair3-* "$STATE_DIR"/.dirs-* \
+    "$STATE_DIR"/.pair4-* "$STATE_DIR"/.dirs2-* 2>/dev/null || true
 
   # Keep the most recent part of an outgrown report, starting at the heading
   # of a scan so no list is cut in half.
@@ -841,6 +852,7 @@ transport_sync() {   # $1 = source, $2 = destination, $3 = delete option
 # sync refuses to delete when a listing failed; this path reaches deletion
 # through "check" and "deletefile" instead, so it has to refuse for itself.
 scan_deletes() {   # $1 = source, $2 = destination
+  : > "$SCAN_FAILED_FILE"
   : > "$UNREADABLE_FILE"
 
   if [ "$PROTOCOL" = "webdav" ]; then
@@ -901,7 +913,7 @@ scan_deletes() {   # $1 = source, $2 = destination
 
           # Reported on its own once the scan has finished, together with what
           # it means for the result, so repeating it here says it twice.
-          /error reading (source|destination) directory/ { next }
+          /error reading (source|destination) (root )?directory/ { next }
 
           # Nothing rclone says at NOTICE adds to a scan: the stats block,
           # "N differences found", "N files missing" and "Failed to check with
@@ -956,7 +968,16 @@ scan_deletes() {   # $1 = source, $2 = destination
       -e 's/^[^ ]* [^ ]* ERROR : \(.*\): error reading destination directory: .*$/\1/p' \
       "$_scan_err" | sort -u > "$UNREADABLE_FILE"
 
-    if [ -s "$UNREADABLE_FILE" ]; then
+    # The pair itself could not be listed, or the server not reached at all.
+    # Then there is no answer, only the reason; the caller decides what that
+    # means rather than reading the empty list as "nothing is missing".
+    grep -E 'error reading (source|destination) root directory|Failed to create file system|couldn.t connect' \
+        "$_scan_err" 2>/dev/null \
+      | head -n 1 | sed 's/^[^ ]* [^ ]* ERROR : //' > "$SCAN_FAILED_FILE" || true
+
+    if [ -s "$SCAN_FAILED_FILE" ]; then
+      :
+    elif [ -s "$UNREADABLE_FILE" ]; then
       # Drop the unreadable folders and everything below them. Compared by
       # length rather than by pattern, so a name holding regex punctuation is
       # matched as the literal text it is.
@@ -987,7 +1008,11 @@ scan_deletes() {   # $1 = source, $2 = destination
     grep -E '^rsync:.*(opendir|change_dir|readdir)' "$_scan_err" \
       > "$UNREADABLE_FILE" 2>/dev/null || : > "$UNREADABLE_FILE"
 
-    [ -s "$UNREADABLE_FILE" ] || cat "$_scan_out"
+    # The server not reached, or the connection lost on the way: no answer.
+    grep -E '^ssh: |connection unexpectedly closed|rsync error: .*\(code (5|10|12|255)\)' \
+        "$_scan_err" 2>/dev/null | head -n 1 > "$SCAN_FAILED_FILE" || true
+
+    [ -s "$UNREADABLE_FILE" ] || [ -s "$SCAN_FAILED_FILE" ] || cat "$_scan_out"
     rm -f "$_scan_out" "$_scan_err"
   fi
 }
@@ -1314,9 +1339,27 @@ hold_paths() {   # $1 = newline separated paths
 # Without this, anything a run did not scan dropped out of the review - and a
 # pull-only run copied back the very files whose deletion the review was
 # asking about, answering the question without anyone being asked.
-carry_pending() {   # $1 = label
+#
+# With a list of folders, only the items inside them are kept: those are the
+# ones a scan could not read, so it can say nothing about them either way.
+carry_pending() {   # $1 = label, $2 = file of folders to limit it to (optional)
   [ -s "$PREV_PENDING" ] || return 0
-  _cp="$(awk -F "$TAB" -v l="$1" '$1 == l' "$PREV_PENDING")"
+  _cp="$(LIMIT="${2:-}" awk -F "$TAB" -v l="$1" '
+    BEGIN {
+      limit = ENVIRON["LIMIT"]
+      if (limit != "") while ((getline d < limit) > 0) if (d != "") inside[d] = 1
+    }
+    $1 != l { next }
+    limit == "" { print; next }
+    {
+      p = $3
+      if (p in inside) { print; next }
+      while (match(p, "/[^/]*$")) {
+        p = substr(p, 1, RSTART - 1)
+        if (p in inside) { print; next }
+      }
+    }
+  ' "$PREV_PENDING")"
   [ -n "$_cp" ] || return 0
   printf '%s\n' "$_cp" >> "$PENDING_FILE"
   printf '%s\n' "$_cp" | cut -f3 >> "$HOLD_FILE"
@@ -1385,6 +1428,19 @@ scan_one_way() {   # $1 = label, $2 = source, $3 = destination
   log "[$label] looking for items that exist on one side only..."
   dels="$(scan_deletes "$src" "$dst")"
 
+  # The server would not list the pair at all. An empty answer then means
+  # nothing - it is not "nothing is missing" - so the review keeps what it was
+  # waiting on, the pair is not synced this time, and the next run tries again.
+  # Taking the empty answer at face value cleared the review, and a sync
+  # without a scan would put back the very files the review is asking about.
+  if [ -s "$SCAN_FAILED_FILE" ]; then
+    RUN_HAD_ERRORS=1
+    PAIR_FAILED=1
+    log "[$label] the server would not list this pair: $(head -n 1 "$SCAN_FAILED_FILE")"
+    carry_pending "$label"
+    return 0
+  fi
+
   if [ -s "$UNREADABLE_FILE" ]; then
     RUN_HAD_ERRORS=1
     _bad="$(wc -l < "$UNREADABLE_FILE" | tr -d ' ')"
@@ -1393,6 +1449,13 @@ scan_one_way() {   # $1 = label, $2 = source, $3 = destination
     [ "$_bad" -gt 10 ] && log "      ... and $(( _bad - 10 )) more"
     log "[$label] nothing inside them is offered for deletion until they can be read"
     cat "$UNREADABLE_FILE" >> "$RETRY_FILE"
+    # What was waiting inside them stays waiting. rsync cannot say which
+    # folder it failed on in terms of the pair, so there the whole list stays.
+    if [ "$PROTOCOL" = "webdav" ]; then
+      carry_pending "$label" "$UNREADABLE_FILE"
+    else
+      carry_pending "$label"
+    fi
   fi
 
   [ -n "$dels" ] || return 0
@@ -1456,7 +1519,28 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
   # rclone reports a failed item as "ERROR : path: reason", rsync as
   # "rsync: ...". Either way these are the items, not the run.
   _errs="/tmp/media-sync.errs.$$"
-  grep -E '^[0-9/]+ [0-9:]+ ERROR : |^rsync: ' "$_rsync_out" > "$_errs" 2>/dev/null || : > "$_errs"
+  _ops="/tmp/media-sync.ops.$$"
+  grep -E '^[0-9/]+ [0-9:]+ ERROR : |^rsync: ' "$_rsync_out" > "$_errs.all" 2>/dev/null || : > "$_errs.all"
+  # rclone also reports on the operation as a whole: each retry of it, and a
+  # root it could not list or reach. Those name no item - counting them as
+  # items turned one refused listing into "6 item(s) could not be
+  # transferred". They go to $_ops, the items to $_errs.
+  : > "$_ops"
+  OPS="$_ops" ROOT="^[A-Za-z0-9]+ root '" awk '
+    {
+      line = $0
+      if (!sub(/^[^ ]* [^ ]* ERROR *: /, "", line)) { if (!seen[$0]++) print; next }
+      if (line ~ /^Attempt [0-9]+\/[0-9]+ / \
+          || line ~ /root directory/ \
+          || line ~ ENVIRON["ROOT"] \
+          || line ~ /file system at / \
+          || line ~ /[Ff]ailed to create file system/ \
+          || line ~ /couldn.t connect/) { print line > ENVIRON["OPS"]; next }
+      # rclone retries the whole run, so one item is named once per attempt.
+      if (!seen[line]++) print
+    }
+  ' "$_errs.all" > "$_errs"
+  rm -f "$_errs.all"
 
   tally "$label" "$_rsync_out"
 
@@ -1521,12 +1605,25 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
       head -n 10 "$_errs" | sed 's/^/      /'
       [ "$_failed" -gt 10 ] && log "      ... and $(( _failed - 10 )) more"
       log "[$label] the rest of this pair went through - the run will be reported as failed"
-    else
-      rm -f "$_errs"
+    fi
+    # A root that could not be listed or reached means the pair as a whole
+    # did not go through, whatever single items were named besides.
+    if grep -vq '^Attempt [0-9]' "$_ops" 2>/dev/null; then
+      RUN_HAD_ERRORS=1
+      PAIR_FAILED=1
+      log "[$label] $_tool could not sync this pair: $(grep -v '^Attempt [0-9]' "$_ops" | head -n 1)"
+    elif [ "$_failed" -eq 0 ] && [ -s "$_ops" ]; then
+      # Only retries were reported. The reason the last one gave is all
+      # there is to go on.
+      RUN_HAD_ERRORS=1
+      PAIR_FAILED=1
+      log "[$label] $_tool could not sync this pair: $(tail -n 1 "$_ops" | sed 's/^Attempt [0-9/]* failed with [0-9]* errors* and: //')"
+    elif [ "$_failed" -eq 0 ]; then
+      rm -f "$_errs" "$_ops"
       die "[$label] $_tool failed (exit $_status)"
     fi
   fi
-  rm -f "$_errs"
+  rm -f "$_errs" "$_ops"
 }
 
 # ---- skipping a pair that cannot have changed ------------------------------
@@ -1537,10 +1634,10 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
 #
 # Each pair keeps a few small files next to the state file:
 #
-#   .pair4-<pair>   the root etag as of the last sync; its modification time is
+#   .pair5-<pair>   the root etag as of the last sync; its modification time is
 #                   when that sync started, which is what the local side gets
 #                   compared against
-#   .dirs2-<pair>   the etags of the folders the change check has visited
+#   .dirs3-<pair>   the etags of the folders the change check has visited
 #   .top-<pair>     the names at the top of the local folder at that time
 #   .retry-<pair>   anything that did not go through, to be looked at again
 #
@@ -1563,8 +1660,8 @@ recording_on() {
 }
 
 pair_key()   { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
-pair_stamp() { printf '%s/.pair4-%s' "$STATE_DIR" "$(pair_key "$1")"; }
-pair_dirs()  { printf '%s/.dirs2-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+pair_stamp() { printf '%s/.pair5-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+pair_dirs()  { printf '%s/.dirs3-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 pair_top()   { printf '%s/.top-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 pair_retry() { printf '%s/.retry-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 
@@ -2270,7 +2367,7 @@ pair_paths() {   # $1 = pair name
       .|"") _rp="${REMOTE_BASE:+$REMOTE_BASE/}" ;;
       *)    _rp="${REMOTE_BASE:+$REMOTE_BASE/}${_rsub%/}/" ;;
     esac
-    printf '%s\t%s\n' "${REMOTE_PREFIX}${_rp}" "${_lloc%/}/"
+    printf '%s\t%s\t%s\n' "${REMOTE_PREFIX}${_rp}" "${_lloc%/}/" "$_x"
     return 0
   done <<PAIRS
 $SYNC_PAIRS
@@ -2343,7 +2440,9 @@ resolve_decisions() {
       *)    log "[$label] unrecognised direction - skipped"; continue ;;
     esac
 
-    build_filter ""
+    # The pair's own excludes as well as the global ones: the re-check below
+    # has to see the pair the way its sync does.
+    build_filter "$(printf '%s' "$_pp" | cut -f3)"
 
     # --- keep: copy the candidates to the side that is missing them ---------
     _keep="/tmp/media-sync.keep.$$"
@@ -2369,6 +2468,14 @@ resolve_decisions() {
       log "[$label] $_n item(s) marked for deletion - re-checking before removing"
       _still="/tmp/media-sync.still.$$"
       scan_deletes "$_other" "$_holder" > "$_still" 2>/dev/null || : > "$_still"
+      # No answer at all is not "nothing is missing any more" - but deleting
+      # without the re-check is not safe either. They stay in the review.
+      if [ -s "$SCAN_FAILED_FILE" ]; then
+        log "[$label] the re-check got no answer: $(head -n 1 "$SCAN_FAILED_FILE")"
+        log "[$label] nothing deleted - these stay in the review and can be tried again"
+        rm -f "$_still" "$_del"
+        continue
+      fi
       if [ -s "$UNREADABLE_FILE" ]; then
         log "[$label] $(wc -l < "$UNREADABLE_FILE" | tr -d ' ') folder(s) could not be read on the other side - anything inside them stays"
       fi
@@ -2433,6 +2540,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
 
   build_filter "$pair_excl"
   [ "$MODE" = "sync" ] && mkdir -p "$lpath"
+  PAIR_FAILED=0
   : > "$HOLD_FILE"
   : > "$RETRY_FILE"
   snapshot_pair "$rpath" "$lpath"
@@ -2486,9 +2594,25 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   if [ "$DO_PUSH" -eq 1 ]; then scan_one_way "$name push" "$lpath"  "$remote"; _push_del="$DEL_OPT"; fi
   apply_holds
 
+  # A pair whose comparison got no answer is not synced at all: without the
+  # scan, a transfer would copy back the very items the review is waiting on.
+  if [ "$PAIR_FAILED" -eq 1 ]; then
+    FAILED_PAIRS="${FAILED_PAIRS:+$FAILED_PAIRS, }$name"
+    log "[$name] not synced this time - the next run tries it again"
+    continue
+  fi
+
   if [ "$DO_PULL" -eq 1 ]; then transfer_one_way "$name pull" "$remote" "$lpath" "$_pull_del"; fi
   if [ "$DO_PUSH" -eq 1 ]; then transfer_one_way "$name push" "$lpath"  "$remote" "$_push_del"; fi
 
+  # Only a pair that went through is recorded as settled. Recording one that
+  # failed made later runs skip it as unchanged, so the change that had not
+  # been synced never was.
+  if [ "$PAIR_FAILED" -eq 1 ]; then
+    FAILED_PAIRS="${FAILED_PAIRS:+$FAILED_PAIRS, }$name"
+    log "[$name] not recorded as synced - the next run compares it again"
+    continue
+  fi
   record_pair_state "$name"
 done <<EOF
 $SYNC_PAIRS
@@ -2496,7 +2620,9 @@ EOF
 
 [ "$MODE" = "sync" ] && [ "$RUN_HAD_ERRORS" -eq 0 ] && LAST_SUCCESS="$(now_iso)"
 FINISHED=1
-if [ "$RUN_HAD_ERRORS" -eq 1 ]; then
+if [ -n "$FAILED_PAIRS" ]; then
+  write_state failed "could not sync $FAILED_PAIRS - see the log"
+elif [ "$RUN_HAD_ERRORS" -eq 1 ]; then
   write_state failed "some items could not be transferred - see the log"
 else
   write_state ok ""
@@ -2506,7 +2632,9 @@ fi
 # scrolling back through the whole run or opening the report file.
 summarise_pending() {
   if [ ! -s "$PENDING_FILE" ]; then
-    [ -s "$PREV_PENDING" ] && [ "$MODE" = "sync" ] \
+    # Only a run that went through can say so. One that failed may simply
+    # not have been able to look.
+    [ -s "$PREV_PENDING" ] && [ "$MODE" = "sync" ] && [ "$RUN_HAD_ERRORS" -eq 0 ] \
       && log "Nothing is waiting for a decision any more"
     return 0
   fi
