@@ -246,6 +246,22 @@ If it happens again and again, the cause is on the server. For external
 storage, the Nextcloud log at the time of the run usually says why the storage
 could not be opened.
 
+If the Nextcloud log has **nothing** at that time, the request was stopped
+before it reached Nextcloud - typically by a **web application firewall**
+(such as ModSecurity with the OWASP Core Rule Set) in front of it. rclone asks
+for a folder listing with a small XML request body but no `Content-Type`
+header, and the Core Rule Set refuses requests that carry a body without one.
+Nextcloud's own apps send the header, so they keep working. To confirm, list a
+folder with and without the header:
+
+```
+curl -u <user> -X PROPFIND -H "Depth: 1" -H "Content-Type:" --data-binary "<d:propfind xmlns:d='DAV:'><d:prop><d:resourcetype/></d:prop></d:propfind>" -o /dev/null -w "HTTP %{http_code}\n" https://<server>/remote.php/dav/files/<user>/
+curl -u <user> -X PROPFIND -H "Depth: 1" -H "Content-Type: application/xml" --data-binary "<d:propfind xmlns:d='DAV:'><d:prop><d:resourcetype/></d:prop></d:propfind>" -o /dev/null -w "HTTP %{http_code}\n" https://<server>/remote.php/dav/files/<user>/
+```
+
+`403` for the first and `207` for the second means the firewall is the cause.
+Its log names the rule; exclude that rule for the Nextcloud site.
+
 ### If a WebDAV sync is slow
 
 WebDAV has no way to ask for a whole tree at once, so a share is listed one

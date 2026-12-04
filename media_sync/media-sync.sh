@@ -218,6 +218,10 @@ STORE_FRESH=0
 PAIR_FAILED=0
 # The pairs that could not be synced, for the result Home Assistant shows.
 FAILED_PAIRS=""
+# What applying the review came to: items carried out, and items that could
+# not be and stay in the review.
+RESOLVE_DONE=0
+RESOLVE_LEFT=0
 # rclone announces a missing config file on every invocation. The backend is
 # configured through the environment on purpose, so there is nothing to put in
 # one - but an empty file it can find is quieter than a notice per command.
@@ -1706,11 +1710,17 @@ urlencode_path() {   # $1 = path
   '
 }
 
+# The request body of both PROPFINDs below is XML, and says so. Without the
+# header curl labels it as a submitted form, which a web application firewall
+# in front of the server may read as an attack and refuse - and a refused
+# request here reads as "changed", so the pair is compared in full every run.
+PROPFIND_TYPE='Content-Type: application/xml; charset=utf-8'
+
 # The etag of one folder on the server, or nothing if it cannot be read.
 remote_etag() {   # $1 = path below the WebDAV root
   command -v curl >/dev/null 2>&1 || return 0
   curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 0' \
-      --max-time 30 \
+      -H "$PROPFIND_TYPE" --max-time 30 \
       --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>' \
       "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null \
     | sed -n 's/.*<[A-Za-z0-9]*:*getetag>\(.*\)<\/[A-Za-z0-9]*:*getetag>.*/\1/p' \
@@ -1870,7 +1880,7 @@ record_pair_state() {   # $1 = label
 # comes back as an empty name, and the caller treats that child as changed.
 propfind_children() {   # $1 = folder below the WebDAV root, "" or ending in /
   _pc="$(curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
-      --max-time 60 \
+      -H "$PROPFIND_TYPE" --max-time 60 \
       --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>' \
       "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null \
     | awk '
@@ -2420,6 +2430,10 @@ resolve_decisions() {
 
   _acted="/tmp/media-sync.acted.$$"
   : > "$_acted"
+  # One count per decision that could not be carried out. The loop below runs
+  # in a pipeline, so the counts go through a file rather than a variable.
+  _left="/tmp/media-sync.left.$$"
+  : > "$_left"
 
   awk 'BEGIN { FS = sprintf("%c", 9) } { print $2 }' "$DECISIONS_FILE" \
     | sort -u | while IFS= read -r label; do
@@ -2430,6 +2444,7 @@ resolve_decisions() {
     _pp="$(pair_paths "$_name")"
     if [ -z "$_pp" ]; then
       log "[$label] that folder pair no longer exists - skipped"
+      { select_paths "$label" keep; select_paths "$label" delete; } | wc -l >> "$_left"
       continue
     fi
     _remote="$(printf '%s' "$_pp" | cut -f1)"
@@ -2437,7 +2452,9 @@ resolve_decisions() {
     case "$_dir" in
       pull) _holder="$_local";  _other="$_remote" ;;
       push) _holder="$_remote"; _other="$_local" ;;
-      *)    log "[$label] unrecognised direction - skipped"; continue ;;
+      *)    log "[$label] unrecognised direction - skipped"
+            { select_paths "$label" keep; select_paths "$label" delete; } | wc -l >> "$_left"
+            continue ;;
     esac
 
     # The pair's own excludes as well as the global ones: the re-check below
@@ -2456,6 +2473,7 @@ resolve_decisions() {
         awk -v l="$label" 'BEGIN{T=sprintf("%c",9)} {print l T $0}' "$_keep" >> "$_acted"
       else
         log "[$label] could not copy the kept items"
+        echo "$_n" >> "$_left"
       fi
     fi
     rm -f "$_keep"
@@ -2473,6 +2491,7 @@ resolve_decisions() {
       if [ -s "$SCAN_FAILED_FILE" ]; then
         log "[$label] the re-check got no answer: $(head -n 1 "$SCAN_FAILED_FILE")"
         log "[$label] nothing deleted - these stay in the review and can be tried again"
+        echo "$_n" >> "$_left"
         rm -f "$_still" "$_del"
         continue
       fi
@@ -2490,6 +2509,7 @@ resolve_decisions() {
           "$_go" >> "$_acted"
       else
         log "[$label] these stay in the review and can be tried again"
+        wc -l < "$_go" >> "$_left"
       fi
       rm -f "$_still" "$_go"
     fi
@@ -2505,7 +2525,9 @@ resolve_decisions() {
   else
     cp "$PENDING_TSV" "$PENDING_FILE"
   fi
-  rm -f "$_acted"
+  RESOLVE_DONE="$(wc -l < "$_acted" | tr -d ' ')"
+  RESOLVE_LEFT="$(awk '{ n += $1 } END { print n + 0 }' "$_left")"
+  rm -f "$_acted" "$_left"
   [ "$DRY_RUN" -eq 1 ] || rm -f "$DECISIONS_FILE"
 }
 
@@ -2522,8 +2544,25 @@ FILTER_OPT="--exclude-from=$FILTER_FILE"
 if [ "$RESOLVE" -eq 1 ]; then
   resolve_decisions
   FINISHED=1
-  write_state ok ""
-  log "Review decisions applied"
+  # Say what actually happened. A run that could carry out nothing used to end
+  # on "Review decisions applied" and count as a success.
+  if [ "$RESOLVE_LEFT" -gt 0 ]; then
+    write_state failed "$RESOLVE_LEFT reviewed item(s) could not be carried out - see the log"
+    if [ "$RESOLVE_DONE" -gt 0 ]; then
+      log "Review decisions carried out for $RESOLVE_DONE item(s) - $RESOLVE_LEFT could not be and stay in the review"
+    else
+      log "Review decisions not carried out - $RESOLVE_LEFT item(s) stay in the review"
+    fi
+  else
+    write_state ok ""
+    if [ "$RESOLVE_DONE" -gt 0 ]; then
+      log "Review decisions applied - $RESOLVE_DONE item(s) carried out"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+      log "Dry run - review decisions not carried out"
+    else
+      log "Review decisions applied - nothing needed doing"
+    fi
+  fi
   exit 0
 fi
 

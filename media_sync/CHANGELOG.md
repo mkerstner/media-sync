@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.5.3
+
+- **Applying a review says what it came to.** A review that could not be
+  carried out - for example because the server would not answer the check
+  before deleting - still ended on "Review decisions applied" and counted as
+  a success. The run now ends by saying how many items were carried out and
+  how many could not be and stay in the review, and a run that left any
+  undone is reported as failed, saying how many.
+- **The quick change checks label their requests as XML.** They were sent as
+  if they were a submitted form, which a web application firewall in front of
+  Nextcloud may refuse. A refused check counts as "changed", so behind such a
+  firewall every run compared everything.
+- The documentation says what to do when a firewall in front of Nextcloud
+  refuses rclone's folder listings.
+
 ## 2.5.2
 
 A pair the server would not list is no longer taken as having nothing to do.
