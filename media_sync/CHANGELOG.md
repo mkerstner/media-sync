@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.6.0
+
+The review can show what is known about each file.
+
+- **Size and modification time** of every waiting file, from the side that
+  has it.
+- **When it was deleted on the server**, from the Nextcloud trash bin, for
+  files that are now only on Home Assistant. Only deletions made through
+  Nextcloud are there.
+- **Since when it has been on one side only**: between the last time the pair
+  was in step and the run that found the difference. Kept for both sides and
+  both ways of connecting.
+- The details are kept next to the review list, in `pending-info.tsv`, and
+  shown by the integration from 1.10.0. The server is asked about a file once,
+  when it first turns up, so a review that waits costs nothing extra.
+
 ## 2.5.4
 
 - **A ready-made exclusion for a web application firewall.** Behind ModSecurity

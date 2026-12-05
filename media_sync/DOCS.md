@@ -659,6 +659,25 @@ Decide on them under Settings > Repairs in Home Assistant.
 When nothing has changed since the run before, that is said in one line
 instead of repeating the list.
 
+### What the review knows about each file
+
+From 2.6.0 the app also records what it knows about each waiting file, and the
+integration (from 1.10.0) shows it next to the name, newest first:
+
+| Detail | Where it comes from |
+| --- | --- |
+| **Size, modified** | The side that has the file. Copies and uploads usually keep the original time, so an old date does not prove the file has been there long. |
+| **Deleted on the server** | The Nextcloud trash bin, for files that are now only on Home Assistant. Only deletions made through Nextcloud are there - not changes made directly to storage behind it, and nothing over SSH. A trash entry from before the pair was last in step is about an earlier file of the same name and is ignored. |
+| **On one side only since** | Between the last time the pair was in step and the run that found the difference. It fits added and deleted files alike, on both sides and over either connection. |
+
+Creation times are not shown: most storage does not keep them reliably.
+
+The server is asked about a file once, when it first turns up - at most 2,000
+per folder pair and run, the rest on the runs after - so a review nobody has
+answered yet costs nothing extra. Files on Home Assistant are looked at afresh
+each run, which costs next to nothing. Files that were already waiting before
+the update get their size and date, but not when they became one-sided.
+
 ### While a decision is outstanding
 
 A candidate is left out of the transfer entirely until you answer for it.
@@ -772,6 +791,11 @@ direction, how many files were new, updated, deleted, re-sent for their
 timestamps alone, or could not be transferred, with a handful of example paths.
 Counts are exact, examples are capped. The integration reads it with the
 **Get changes summary** action, which is worth pairing with a scheduled email.
+
+The full list of what is waiting for a decision is in
+`/config/media_sync/pending.tsv`, and what is known about each item - size,
+times, and when it was deleted on the server - in
+`/config/media_sync/pending-info.tsv`. Both disappear when the review is empty.
 
 Both transports are counted. Until 2.4.0 only rsync was understood, so a run
 over WebDAV never said what it had transferred. The lines those counts are made

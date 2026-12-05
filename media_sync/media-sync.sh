@@ -169,6 +169,12 @@ DELETE_REPORT_MAX_BYTES="${DELETE_REPORT_MAX_BYTES:-5242880}"
 PENDING_TSV="${PENDING_TSV:-$STATE_DIR/pending.tsv}"
 # Decisions written by the integration: action 	 label 	 folder
 DECISIONS_FILE="${DECISIONS_FILE:-$STATE_DIR/decisions.tsv}"
+# What is known about each item in the review - size, times, and when it was
+# deleted on the server. See build_pending_info.
+PENDING_INFO="${PENDING_INFO:-$STATE_DIR/pending-info.tsv}"
+# Most items asked about on the server per folder pair and run. The rest are
+# asked about on the runs after.
+MAX_DETAILS_FETCH="${MAX_DETAILS_FETCH:-2000}"
 # Most folder groups to show before rolling up to a shallower level.
 MAX_GROUPS="${MAX_GROUPS:-40}"
 
@@ -186,6 +192,10 @@ UNREADABLE_FILE="/tmp/media-sync.unreadable.$$"
 # Why a scan got no answer at all - the pair could not be listed, or the
 # server not reached. Empty when the scan worked.
 SCAN_FAILED_FILE="/tmp/media-sync.scanfailed.$$"
+# The details of the review as this run leaves it, and when each pair was
+# last known to be in step before this run began.
+INFO_FILE="/tmp/media-sync.info.$$"
+SYNCED_BEFORE_FILE="/tmp/media-sync.syncedbefore.$$"
 # Paths the review has not answered for yet. Until it does, neither side may
 # act on them. Copying one back would undo the very deletion the review is
 # asking about, and a later "delete it on the other side" would then leave the
@@ -275,6 +285,8 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 TAB="$(printf '\t')"
 
 STARTED="$(now_iso)"
+RUN_EPOCH="$(date +%s)"
+PAIR_START_EPOCH="$RUN_EPOCH"
 FINISHED=0
 # Set when a pair got through with some items failing. The run still counts as
 # failed at the end, but it finishes first.
@@ -502,6 +514,16 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
     # every few seconds.
     mkdir -p "$(dirname "$PENDING_TSV")"
     cp "$PENDING_FILE" "$PENDING_TSV"
+    # And what is known about each item, for the review. A run that ends
+    # early still carries over what was known.
+    if [ "$1" != "running" ]; then
+      [ -s "$INFO_FILE" ] || build_pending_info 0 || : > "$INFO_FILE"
+      if [ -s "$INFO_FILE" ]; then
+        cp "$INFO_FILE" "$PENDING_INFO"
+      else
+        rm -f "$PENDING_INFO" 2>/dev/null || true
+      fi
+    fi
   elif [ "$1" = "ok" ]; then
     # Only a run that got to the end can say there is nothing pending.
     #
@@ -513,7 +535,7 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
     #
     # A failed or interrupted run has not established anything either, and the
     # previous list is still the best that is known.
-    rm -f "$PENDING_TSV" 2>/dev/null || true
+    rm -f "$PENDING_TSV" "$PENDING_INFO" 2>/dev/null || true
   fi
   [ "$1" = "running" ] && _finished="" || _finished="$(now_iso)"
 
@@ -549,6 +571,7 @@ cleanup() {
         "$CHANGES_FILE" \
         "$HOLD_FILE" "$FILTER_FILE.hold" \
         "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" "$SCAN_FAILED_FILE" \
+        "$INFO_FILE" "$SYNCED_BEFORE_FILE" \
         "$PAIR_MARK" "$PAIR_TOP" "$NARROW_FILE" "$WHY_FILE" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
         /tmp/media-sync.errs.$$ 2>/dev/null
@@ -605,6 +628,9 @@ mkdir -p "$(dirname "$STATE_FILE")"
 : > "$PENDING_FILE"
 : > "$CHANGES_FILE"
 if [ -s "$PENDING_TSV" ]; then cp "$PENDING_TSV" "$PREV_PENDING"; else : > "$PREV_PENDING"; fi
+: > "$SYNCED_BEFORE_FILE"
+# Whether xargs can take names separated by NUL, which any name can be.
+if printf 'x\000' | xargs -0 -r true >/dev/null 2>&1; then XARGS0=1; else XARGS0=0; fi
 LAST_SUCCESS="$(prev_field last_success)"
 
 # Neither a dry run nor a scan writes anything, so they take no lock.
@@ -1668,6 +1694,15 @@ pair_stamp() { printf '%s/.pair5-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 pair_dirs()  { printf '%s/.dirs3-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 pair_top()   { printf '%s/.top-%s' "$STATE_DIR" "$(pair_key "$1")"; }
 pair_retry() { printf '%s/.retry-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+# When the pair was last known to be in step: the start of its last sync, in
+# seconds since 1970. Kept whatever the transport, for the review's "on one
+# side only since".
+pair_synced() { printf '%s/.synced-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+mark_pair_synced() {   # $1 = pair name
+  [ "$MODE" = "sync" ] || return 0
+  mkdir -p "$STATE_DIR"
+  echo "$PAIR_START_EPOCH" > "$(pair_synced "$1")" 2>/dev/null || true
+}
 
 # Why a pair is compared the way it is, for the log line that says so. Written
 # to a file because the functions that know are run inside command
@@ -2531,6 +2566,284 @@ resolve_decisions() {
   [ "$DRY_RUN" -eq 1 ] || rm -f "$DECISIONS_FILE"
 }
 
+# ---- details of what is waiting ---------------------------------------------
+# Next to the review list the app keeps what it knows about each item, so the
+# review can show it: size and modification time from the side that has it,
+# when the item became one-sided, and - for a file deleted on the server
+# through Nextcloud - when that was, from the trash bin. It is a file of its
+# own because integrations before 1.10.0 read pending.tsv by position.
+#
+#   label  path  size  modified  since_from  since_to  deleted
+#
+# size is in bytes, "dir" for a folder, "?" while it has not been looked up,
+# and empty when the item could not be found. Times are seconds since 1970,
+# empty when unknown. deleted is "?" while the trash bin has not been asked.
+# since_from and since_to bound when the item became one-sided: the pair was
+# last known to be in step at since_from, and the item was first found at
+# since_to. Items already waiting when this was introduced have neither.
+#
+# The server is asked about an item once, when it first turns up, so a list
+# nobody has answered yet does not cost a request on every run. Items on the
+# local side are looked at afresh each time, which costs next to nothing.
+
+# Seconds since 1970 for a UTC date and time, as rclone and rsync print them
+# ("2026-12-04 21:10:20" or "2026/12/04 21:10:20"). Plain arithmetic, so no
+# date implementation has to understand the format.
+AWK_EPOCH='
+  function epoch(d, t,   a, y, m, dd, era, yoe, doy, doe) {
+    gsub("/", "-", d)
+    if (split(d, a, "-") != 3) return ""
+    y = a[1] + 0; m = a[2] + 0; dd = a[3] + 0
+    if (y < 1970 || m < 1 || m > 12 || dd < 1 || dd > 31) return ""
+    if (split(t, a, ":") < 2) return ""
+    if (m <= 2) { y--; m += 12 }
+    era = int(y / 400)
+    yoe = y - era * 400
+    doy = int((153 * (m - 3) + 2) / 5) + dd - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    return (era * 146097 + doe - 719468) * 86400 + a[1] * 3600 + a[2] * 60 + int(a[3])
+  }
+'
+
+# Size, modification time and kind of local items. Relative paths on stdin,
+# "path<TAB>size<TAB>modified" out, size being "dir" for a folder. Items that
+# do not exist are simply not printed.
+local_details() {   # $1 = local root, ending in /
+  if [ "$XARGS0" -eq 1 ]; then
+    ROOT="$1" awk '{ print ENVIRON["ROOT"] $0 }' \
+      | tr '\n' '\000' \
+      | xargs -0 -r stat -c "%F$TAB%s$TAB%Y$TAB%n" 2>/dev/null
+  else
+    while IFS= read -r _ld; do
+      stat -c "%F$TAB%s$TAB%Y$TAB%n" "$1$_ld" 2>/dev/null
+    done
+  fi | ROOT="$1" awk -F "$TAB" '
+    BEGIN { OFS = FS; r = ENVIRON["ROOT"] }
+    NF >= 4 {
+      n = $4
+      for (i = 5; i <= NF; i++) n = n FS $i
+      if (substr(n, 1, length(r)) == r) n = substr(n, length(r) + 1)
+      print n, ($1 == "directory" ? "dir" : $2), $3
+    }'
+}
+
+# The same for items on the server, listed in a file. Fails only when the
+# server gave no answer at all; items it does not have are left out.
+remote_details() {   # $1 = remote root, $2 = file of relative paths
+  _rd="/tmp/media-sync.rdetails.$$"
+  : > "$_rd"
+  if [ "$PROTOCOL" = "webdav" ]; then
+    # In UTC, so the times need no time zone to be read back.
+    TZ=UTC rclone lsf -R --files-from "$2" --format pst --separator "$TAB" \
+        $RCLONE_NET "$1" < /dev/null > "$_rd" 2>/dev/null
+    _rs=$?
+    [ "$_rs" -eq 0 ] || [ -s "$_rd" ] || { rm -f "$_rd"; return 1; }
+    awk -F "$TAB" "$AWK_EPOCH"'
+      BEGIN { OFS = FS }
+      NF >= 3 {
+        split($3, dt, " ")
+        p = $1; size = $2
+        if (p ~ /\/$/) { sub(/\/$/, "", p); size = "dir" }
+        print p, size, epoch(dt[1], dt[2])
+      }' "$_rd"
+  else
+    # -8 leaves names with umlauts as they are rather than escaping them.
+    # rsync groups the digits of a size with commas; they are dropped.
+    TZ=UTC rsync --list-only -8 --files-from="$2" -e "$RSH" "$1" \
+        < /dev/null > "$_rd" 2>/dev/null
+    _rs=$?
+    [ "$_rs" -eq 0 ] || [ "$_rs" -eq 23 ] || [ -s "$_rd" ] || { rm -f "$_rd"; return 1; }
+    awk "$AWK_EPOCH"'
+      BEGIN { OFS = sprintf("%c", 9) }
+      NF >= 5 {
+        line = $0
+        for (i = 1; i <= 4; i++) sub(/^[^ ]+ +/, "", line)
+        size = $2; gsub(",", "", size)
+        if (substr($1, 1, 1) == "d") size = "dir"
+        print line, size, epoch($3, $4)
+      }' "$_rd"
+  fi
+  rm -f "$_rd"
+}
+
+# Everything in the Nextcloud trash bin: "original location<TAB>deleted".
+# The location is relative to the user's files, like the paths of the pairs.
+# Fails when the trash bin cannot be read, or this is not Nextcloud.
+trash_entries() {
+  case "$WEBDAV_URL" in */remote.php/dav/files/*) ;; *) return 1 ;; esac
+  _tb="${WEBDAV_URL%%/remote.php/dav/files/*}"
+  _tu="${WEBDAV_URL#*/remote.php/dav/files/}"
+  _tu="${_tu%%/*}"
+  _tr="/tmp/media-sync.trash.$$"
+  curl -sS -f -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
+      -H "$PROPFIND_TYPE" --max-time 120 \
+      --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><nc:trashbin-original-location/><nc:trashbin-deletion-time/></d:prop></d:propfind>' \
+      "$_tb/remote.php/dav/trashbin/$(urlencode_path "$_tu")/trash/" \
+      < /dev/null > "$_tr" 2>/dev/null || { rm -f "$_tr"; return 1; }
+  # Read tag by tag, so it does not matter how the answer is laid out or which
+  # prefixes the server gives its namespaces.
+  awk '
+    BEGIN { RS = "<"; QT = sprintf("%c", 34); AP = sprintf("%c", 39) }
+    function unescape(s) {
+      gsub("&lt;", "<", s); gsub("&gt;", ">", s); gsub("&quot;", QT, s)
+      gsub("&#0*39;", AP, s); gsub("&apos;", AP, s); gsub("&amp;", "\\&", s)
+      return s
+    }
+    {
+      tag = $0; sub(/>.*/, "", tag)
+      text = $0; sub(/^[^>]*>/, "", text)
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", text)
+      if (tag ~ /^\//) {
+        if (tag ~ /^\/([A-Za-z0-9]+:)?response$/) {
+          if (loc != "" && when ~ /^[0-9]+$/) printf "%s\t%s\n", unescape(loc), when
+          loc = ""; when = ""
+        }
+        next
+      }
+      name = tag; sub(/[ \t\r\n].*/, "", name); sub(/^.*:/, "", name)
+      if (name == "trashbin-original-location") { loc = text; sub(/^\//, "", loc) }
+      else if (name == "trashbin-deletion-time") when = text
+    }' "$_tr"
+  rm -f "$_tr"
+}
+
+# Write $INFO_FILE for everything in $PENDING_FILE. Never fatal: whatever
+# cannot be found out is left unknown, and the review shows less.
+build_pending_info() {   # $1 = 1 to look things up, 0 to carry over what is known
+  : > "$INFO_FILE"
+  [ -s "$PENDING_FILE" ] || return 0
+  _iw="/tmp/media-sync.infowork.$$"
+  _res="/tmp/media-sync.infores.$$"
+  _req="/tmp/media-sync.inforeq.$$"
+  _pre="/tmp/media-sync.infopre.$$"
+  _bin="/tmp/media-sync.infobin.$$"
+  : > "$_res"; : > "$_req"; : > "$_pre"; : > "$_bin"
+  if [ "$PROTOCOL" = "webdav" ]; then _dav=1; else _dav=0; fi
+
+  # What is already known, and what is new. An item that was waiting before
+  # this run but has no details yet was waiting before they were recorded,
+  # so when it became one-sided is not known.
+  OLD="$PENDING_INFO" PREV="$PREV_PENDING" SYNCED="$SYNCED_BEFORE_FILE" \
+  NOW="$RUN_EPOCH" DAV="$_dav" awk -F "$TAB" '
+    BEGIN {
+      OFS = FS
+      while ((getline l < ENVIRON["OLD"]) > 0) { split(l, f, FS); old[f[1] FS f[2]] = l }
+      while ((getline l < ENVIRON["PREV"]) > 0) { split(l, f, FS); prev[f[1] FS f[3]] = 1 }
+      while ((getline l < ENVIRON["SYNCED"]) > 0) { split(l, f, FS); synced[f[1]] = f[2] }
+    }
+    {
+      k = $1 FS $3
+      if (seen[k]++) next
+      if (k in old) {
+        split(old[k], f, FS)
+        print $1, $2, $3, f[3], f[4], f[5], f[6], f[7]
+        next
+      }
+      pair = $1; sub(/ (pull|push)$/, "", pair)
+      if (k in prev) { from = ""; to = "" } else { from = synced[pair]; to = ENVIRON["NOW"] }
+      del = ($2 == "local" && ENVIRON["DAV"] == "1") ? "?" : ""
+      print $1, $2, $3, "?", "", from, to, del
+    }
+  ' "$PENDING_FILE" > "$_iw"
+
+  _bin_ok=0
+  if [ "$1" = "1" ]; then
+    _asked=0
+    awk -F "$TAB" '{ print $1 FS $2 }' "$_iw" | sort -u > "$_iw.labels"
+    while IFS="$TAB" read -r _label _side; do
+      _pp="$(pair_paths "${_label% *}")"
+      [ -n "$_pp" ] || continue
+      _remote="$(printf '%s' "$_pp" | cut -f1)"
+      _local="$(printf '%s' "$_pp" | cut -f2)"
+      _list="/tmp/media-sync.infolist.$$"
+      case "$_side" in
+        local)
+          # A local folder that is not there at all (a share not mounted, say)
+          # says nothing about the items in it.
+          [ -d "$_local" ] || continue
+          L="$_label" awk -F "$TAB" '$1 == ENVIRON["L"] { print $3 }' "$_iw" \
+            | local_details "$_local" \
+            | L="$_label" awk -v OFS="$TAB" '{ print ENVIRON["L"], $0 }' >> "$_res"
+          printf '#local\t%s\n' "$_label" >> "$_res"
+          # Where these would be in the trash bin, if they were deleted there.
+          _sub="${WEBDAV_URL#*/remote.php/dav/files/}"
+          case "$_sub" in */*) _sub="${_sub#*/}" ;; *) _sub="" ;; esac
+          printf '%s\t%s%s\n' "$_label" "$_sub" "${_remote#dav:}" >> "$_pre"
+          ;;
+        remote)
+          L="$_label" MAX="$MAX_DETAILS_FETCH" awk -F "$TAB" '
+            $1 == ENVIRON["L"] && $4 == "?" && n < ENVIRON["MAX"] + 0 { print $3; n++ }
+          ' "$_iw" > "$_list"
+          if [ -s "$_list" ]; then
+            if remote_details "$_remote" "$_list" > "$_list.out"; then
+              L="$_label" awk -v OFS="$TAB" '{ print ENVIRON["L"], $0 }' "$_list" >> "$_req"
+              L="$_label" awk -v OFS="$TAB" '{ print ENVIRON["L"], $0 }' "$_list.out" >> "$_res"
+              _asked=$(( _asked + $(wc -l < "$_list" | tr -d ' ') ))
+            else
+              log "[$_label] the server did not say anything about the waiting items - asked again next run"
+            fi
+          fi
+          rm -f "$_list" "$_list.out"
+          ;;
+      esac
+    done < "$_iw.labels"
+    rm -f "$_iw.labels"
+    [ "$_asked" -gt 0 ] && log "looked up $_asked waiting item(s) on the server, for the review"
+
+    if [ "$_dav" -eq 1 ] && awk -F "$TAB" '$2 == "local" && $8 == "?" { f = 1; exit } END { exit !f }' "$_iw"; then
+      if trash_entries > "$_bin"; then
+        _bin_ok=1
+      else
+        log "the Nextcloud trash bin could not be read - asked again next run"
+      fi
+    fi
+  fi
+
+  # Put it together. A lookup that ran answers for every item it covered:
+  # what it did not find is no longer there.
+  RES="$_res" REQ="$_req" PRE="$_pre" BIN="$_bin" BINOK="$_bin_ok" \
+  awk -F "$TAB" '
+    BEGIN {
+      OFS = FS
+      while ((getline l < ENVIRON["RES"]) > 0) {
+        n = split(l, f, FS)
+        if (f[1] == "#local") { statted[f[2]] = 1; continue }
+        if (n < 4) continue
+        size[f[1] FS f[2]] = f[3]; mod[f[1] FS f[2]] = f[4]
+      }
+      while ((getline l < ENVIRON["REQ"]) > 0) { split(l, f, FS); asked[f[1] FS f[2]] = 1 }
+      while ((getline l < ENVIRON["PRE"]) > 0) { split(l, f, FS); prefix[f[1]] = f[2] }
+      while ((getline l < ENVIRON["BIN"]) > 0) {
+        split(l, f, FS)
+        if (!(f[1] in bin) || f[2] + 0 > bin[f[1]] + 0) bin[f[1]] = f[2]
+      }
+      binok = ENVIRON["BINOK"] == "1"
+    }
+    {
+      label = $1; side = $2; path = $3; s = $4; m = $5; from = $6; to = $7; del = $8
+      k = label FS path
+      if (k in size) { s = size[k]; m = mod[k] }
+      else if ((side == "local" && (label in statted)) || (k in asked)) { s = ""; m = "" }
+      if (side == "local" && del == "?" && binok && (label in prefix)) {
+        # The item itself, or a folder above it that went to the trash whole.
+        p = prefix[label] path; sub(/\/$/, "", p)
+        t = ""
+        while (p != "") {
+          if (p in bin) { t = bin[p]; break }
+          if (!match(p, "/[^/]*$")) break
+          p = substr(p, 1, RSTART - 1)
+        }
+        # A deletion from before the pair was last in step is about an
+        # earlier copy of the same name, not about this one.
+        if (t != "" && from != "" && t + 0 < from + 0) t = ""
+        del = t
+      }
+      print label, path, s, m, from, to, del
+    }
+  ' "$_iw" > "$INFO_FILE"
+  rm -f "$_iw" "$_res" "$_req" "$_pre" "$_bin"
+}
+
 # ---- step 4: run both directions for every pair ----------------------------
 [ "$DRY_RUN" -eq 1 ] && log "DRY RUN - no files will be written"
 [ "$SCAN_ONLY" -eq 1 ] && log "SCAN ONLY - looking for deletion candidates"
@@ -2543,6 +2856,7 @@ FILTER_OPT="--exclude-from=$FILTER_FILE"
 # A resolve run only applies decisions - it never syncs.
 if [ "$RESOLVE" -eq 1 ]; then
   resolve_decisions
+  build_pending_info 0 || : > "$INFO_FILE"
   FINISHED=1
   # Say what actually happened. A run that could carry out nothing used to end
   # on "Review decisions applied" and count as a success.
@@ -2580,6 +2894,14 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   build_filter "$pair_excl"
   [ "$MODE" = "sync" ] && mkdir -p "$lpath"
   PAIR_FAILED=0
+  # When the pair was last in step, before this run - the start of what the
+  # review calls "on one side only since" for anything found now.
+  PAIR_START_EPOCH="$(date +%s)"
+  _was="$(cat "$(pair_synced "$name")" 2>/dev/null || true)"
+  if [ -z "$_was" ] && [ -f "$(pair_stamp "$name")" ]; then
+    _was="$(date -r "$(pair_stamp "$name")" +%s 2>/dev/null || true)"
+  fi
+  printf '%s\t%s\n' "$name" "$_was" >> "$SYNCED_BEFORE_FILE"
   : > "$HOLD_FILE"
   : > "$RETRY_FILE"
   snapshot_pair "$rpath" "$lpath"
@@ -2593,6 +2915,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     log "      the server tag is unchanged and nothing under $lpath is newer than then"
     carry_pending "$name pull"
     carry_pending "$name push"
+    mark_pair_synced "$name"
     continue
   fi
 
@@ -2653,11 +2976,13 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     continue
   fi
   record_pair_state "$name"
+  mark_pair_synced "$name"
 done <<EOF
 $SYNC_PAIRS
 EOF
 
 [ "$MODE" = "sync" ] && [ "$RUN_HAD_ERRORS" -eq 0 ] && LAST_SUCCESS="$(now_iso)"
+build_pending_info 1 || : > "$INFO_FILE"
 FINISHED=1
 if [ -n "$FAILED_PAIRS" ]; then
   write_state failed "could not sync $FAILED_PAIRS - see the log"
