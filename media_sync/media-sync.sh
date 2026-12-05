@@ -303,6 +303,43 @@ prev_field() {
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
+# Where each folder pair lives, for the review to say: the folder on Home
+# Assistant, the folder on the server - as Nextcloud's own file list shows it,
+# or as user@host:path over SSH - and, for Nextcloud, the address of its web
+# interface. Empty until the connection has been set up.
+pairs_json() {
+  [ -n "${REMOTE_PREFIX:-}" ] || return 0
+  _pj_web=""; _pj_sub=""
+  if [ "$PROTOCOL" = "webdav" ]; then
+    case "$WEBDAV_URL" in
+      */remote.php/dav/files/*)
+        _pj_web="${WEBDAV_URL%%/remote.php/dav/files/*}"
+        _pj_sub="${WEBDAV_URL#*/remote.php/dav/files/}"
+        case "$_pj_sub" in */*) _pj_sub="${_pj_sub#*/}" ;; *) _pj_sub="" ;; esac
+        ;;
+    esac
+  fi
+  _pj_sep=""
+  while IFS='|' read -r _pj_n _pj_rsub _pj_lloc _pj_x; do
+    [ -n "$_pj_n" ] || continue
+    case "$_pj_rsub" in
+      .|"") _pj_rp="${REMOTE_BASE:+$REMOTE_BASE/}" ;;
+      *)    _pj_rp="${REMOTE_BASE:+$REMOTE_BASE/}${_pj_rsub%/}/" ;;
+    esac
+    if [ "$PROTOCOL" = "webdav" ]; then
+      _pj_server="/$_pj_sub$_pj_rp"
+    else
+      _pj_server="$REMOTE_PREFIX$_pj_rp"
+    fi
+    printf '%s{"name": "%s", "local": "%s", "server": "%s", "web": "%s"}' "$_pj_sep" \
+      "$(json_escape "$_pj_n")" "$(json_escape "${_pj_lloc%/}/")" \
+      "$(json_escape "$_pj_server")" "$(json_escape "$_pj_web")"
+    _pj_sep=", "
+  done <<PAIRS
+$SYNC_PAIRS
+PAIRS
+}
+
 # Turn the recorded candidates into the two JSON arrays the state file needs.
 # Prints exactly two lines: the legacy flat list first, the grouped list
 # second.
@@ -552,6 +589,7 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
   "pending": [$_pending],
   "pending_groups": [$_groups],
   "changes": [$_changes],
+  "pairs": [$(pairs_json)],
   "error": "$(json_escape "${2:-}")"
 }
 JSON

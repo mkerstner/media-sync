@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.1
+
+- **The review can say where a folder is.** The state file now carries, for
+  each folder pair, the folder on Home Assistant, the folder on the server as
+  Nextcloud's file list shows it (or `user@host:path` over SSH), and for
+  Nextcloud the address of its web interface. The integration (from 1.10.1)
+  shows both paths at the top of a folder's form and links to the folder in
+  Nextcloud.
+
 ## 2.6.0
 
 The review can show what is known about each file.

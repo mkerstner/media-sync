@@ -797,6 +797,11 @@ The full list of what is waiting for a decision is in
 times, and when it was deleted on the server - in
 `/config/media_sync/pending-info.tsv`. Both disappear when the review is empty.
 
+From 2.6.1 the state file also says where each folder pair lives - the folder
+on Home Assistant, the folder on the server as Nextcloud's file list shows it
+(or `user@host:path` over SSH), and for Nextcloud the address of its web
+interface - so the review can show where a folder is and link to it.
+
 Both transports are counted. Until 2.4.0 only rsync was understood, so a run
 over WebDAV never said what it had transferred. The lines those counts are made
 of are now always asked for and shown only at **Files** verbosity or above, so
