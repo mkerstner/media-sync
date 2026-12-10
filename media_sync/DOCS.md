@@ -70,15 +70,68 @@ That is a real difference from SSH, and worth knowing before you choose it.
 1. Go to **Settings → Apps → ⋮ → Repositories** and add
    `https://github.com/mkerstner/media-sync`.
 2. Find **Media Sync** in the store and install it.
-3. Start it once. It creates a key at `/ssl/media_sync/remote.key`, drops a
-   copy of the sync script at `/config/scripts/media-sync.sh`, and prints
-   the public half to its log.
-4. Give that public key to your remote server, so it will let Home Assistant in
-   without a password. On most servers you append it to `~/.ssh/authorized_keys`.
-5. Fill in the settings below, then install the **Media Sync** integration to
-   get buttons, status and the deletion confirmation. It comes from the
-   Marketplace: **Settings → Marketplace → Add from link**, enter
-   `mkerstner/media-sync-integration`, and install **Media Sync**.
+3. Choose **How to connect** and fill in its section of the settings - see
+   [Connecting over SSH](#connecting-over-ssh) or
+   [Connecting to Nextcloud](#connecting-to-nextcloud-or-any-webdav-share)
+   below.
+4. Start it once. It drops a copy of the sync script at
+   `/config/scripts/media-sync.sh`. Over SSH it also creates its key pair and
+   prints the public key to its log - give that key to the server, then start
+   the app again.
+5. Install the **Media Sync** integration to get buttons, status and the
+   deletion confirmation. It comes from the Marketplace: **Settings →
+   Marketplace → Add from link**, enter `mkerstner/media-sync-integration`, and
+   install **Media Sync**.
+
+## Connecting over SSH
+
+Set **How to connect** to SSH and fill in three fields: the server's
+**Address**, the **Username** to log in as, and the **Port** (usually 22).
+There is no password field, on purpose: the app logs in with a key pair of its
+own (see [Is it secure?](#is-it-secure) for why).
+
+**The key pair.** The first start with SSH selected creates it: an ed25519 key
+in `/ssl/media_sync/remote.key`, with the public half next to it in
+`remote.key.pub`. A setup that started out on WebDAV gets its key on the first
+start after switching to SSH. The private half never leaves that folder.
+
+**Where to find the public key** - any of these, whenever you need it:
+
+- the app's **Log** tab, which prints it on every start;
+- the **Media Sync** device in Home Assistant (with the integration from
+  1.12.0): **Settings → Devices & services → Media Sync**, under *Diagnostic*,
+  the entity **SSH public key** - open it to copy the key. It appears after the
+  first run over SSH;
+- the file `/ssl/media_sync/remote.key.pub`, for example through the Samba
+  share `ssl` or a file editor app.
+
+It is one line that starts with `ssh-ed25519` and ends with `media-sync`.
+
+**Giving it to the server.** Add that line to the file
+`~/.ssh/authorized_keys` of the account the app logs in as. From a computer
+that can already log in there:
+
+```
+echo 'ssh-ed25519 AAAA... media-sync' >> ~/.ssh/authorized_keys
+```
+
+`~/.ssh` must belong to that account and allow nobody else in (`chmod 700
+~/.ssh`, `chmod 600 ~/.ssh/authorized_keys`), or the server ignores the file.
+Many NAS systems also have a page in their web interface for adding SSH keys.
+
+**What the server needs.** An SSH login for that account, and `rsync`
+installed - the app runs rsync on both ends. Most NAS systems and Linux
+servers have it.
+
+**The first connection** records the server's fingerprint, and later runs
+refuse a server whose fingerprint has changed. If the server was reinstalled
+on purpose, remove its line from `/ssl/media_sync/known_hosts`, and the next
+run records the new one.
+
+**A new key.** Delete `/ssl/media_sync/remote.key` and `remote.key.pub`, start
+the app, and give the new public key to the server. Then remove the old line
+from `authorized_keys` there: as long as it stays, the server still accepts the
+old key from anyone holding a copy of it.
 
 ## Connecting to Nextcloud, or any WebDAV share
 

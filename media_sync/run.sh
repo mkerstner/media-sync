@@ -90,6 +90,19 @@ if [ "${PROTOCOL}" = "ssh" ]; then
     bashio::log.warning "Install this public key on the remote server, then start the app again:"
     bashio::log.warning "$(cat "${KEY_FILE}.pub")"
     log_line "app" "generated a new SSH key at ${KEY_FILE}"
+  else
+    # The public half can be made again from the private key, should it have
+    # gone missing.
+    if ! bashio::fs.file_exists "${KEY_FILE}.pub"; then
+      ssh-keygen -y -f "${KEY_FILE}" > "${KEY_FILE}.pub" 2>/dev/null \
+        || rm -f "${KEY_FILE}.pub"
+    fi
+    # Shown on every start, not only the first, so it can always be found in
+    # the Log tab. Home Assistant also shows it on the Media Sync device.
+    if bashio::fs.file_exists "${KEY_FILE}.pub"; then
+      bashio::log.info "This app logs in with the SSH key below. Install it on the server if it is not there yet:"
+      bashio::log.info "$(cat "${KEY_FILE}.pub")"
+    fi
   fi
   chmod 600 "${KEY_FILE}"
 fi

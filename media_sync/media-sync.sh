@@ -303,6 +303,15 @@ prev_field() {
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
+# The public half of the app's SSH key, for Home Assistant to show on the
+# Media Sync device - only over SSH, and only the public half. The private key
+# never leaves its folder.
+ssh_public_key() {
+  [ "${PROTOCOL:-}" = "ssh" ] || return 0
+  [ -n "${REMOTE_KEY:-}" ] && [ -r "${REMOTE_KEY}.pub" ] || return 0
+  head -n 1 "${REMOTE_KEY}.pub" | tr -d '\r'
+}
+
 # Where each folder pair lives, for the review to say: the folder on Home
 # Assistant, the folder on the server - as Nextcloud's own file list shows it,
 # or as user@host:path over SSH - and, for Nextcloud, the address of its web
@@ -590,6 +599,7 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
   "pending_groups": [$_groups],
   "changes": [$_changes],
   "pairs": [$(pairs_json)],
+  "ssh_public_key": "$(json_escape "$(ssh_public_key)")",
   "error": "$(json_escape "${2:-}")"
 }
 JSON

@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.7.0
+
+The app's SSH key is easier to find, and SSH has a setup section of its own.
+
+- **The public key is printed on every start** over SSH, not only on the
+  start that created it, so it can always be found in the Log tab. Should the
+  public half have gone missing, it is made again from the private key.
+- **The state file carries the public key** (only the public half, and only
+  over SSH), so the integration can show it on the Media Sync device from
+  1.12.0.
+- **A "Connecting over SSH" section** in the documentation: the three
+  settings, where the key comes from and where to find it, how to give it to
+  the server, what the server needs, the server's fingerprint, and how to
+  replace the key. The setup steps no longer suggest that a key is made on
+  every first start - only with SSH selected.
+- The settings say plainly that SSH has no password, and why.
+
 ## 2.6.1
 
 - **The review can say where a folder is.** The state file now carries, for

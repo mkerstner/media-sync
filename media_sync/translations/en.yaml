@@ -21,9 +21,10 @@ configuration:
   ssh:
     name: SSH connection
     description: >-
-      Used only when How to connect is set to SSH. The app logs in with a key
-      it creates for itself and prints on first start, so there is no password
-      to set here.
+      Used only when How to connect is set to SSH. There is no password: the
+      app logs in with a key pair of its own, made on the first start with SSH
+      selected. Its public key is shown in the app's log on every start, and on
+      the Media Sync device in Home Assistant.
     fields:
       host:
         name: Address
@@ -31,7 +32,10 @@ configuration:
           Hostname or IP of the server, for example storage.example.com.
       user:
         name: Username
-        description: The account to log in as on that server.
+        description: >-
+          The account to log in as on that server. No password goes with it -
+          the server has to know the app's public key instead, see the
+          documentation.
       port:
         name: Port
         description: The port the server listens on for SSH. Usually 22.
