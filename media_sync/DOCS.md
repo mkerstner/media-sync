@@ -375,25 +375,41 @@ bandwidth, and the things that help are the ones that reduce or overlap them:
   one.
 
 - **How deep to look for changes**, under Advanced, decides what happens once
-  something *has* changed. At 0 the whole pair is compared, however small the
-  change was. At 1 the folders below the pair root are asked individually and
-  only the ones that moved are compared; at 2 the level below that, and so on.
-  The default is 2.
+  something *has* changed. The app follows the change down the tree, one
+  request per changed folder, until it reaches the folder the change is in,
+  and compares only that. This setting is how far down it may follow: at 0
+  the whole pair is compared however small the change was, at 1 it stops at
+  the folders directly below the pair, and so on. New installs start at 10.
+  Before 2.8.0 the default was 2, and an install from then keeps that - Home
+  Assistant does not change stored settings on an update - so raise it to 10
+  if yours is still at 2.
 
-  Each level costs one request per changed folder at that level, and saves
-  comparing everything that did not change. On a share where one folder gets
-  edited and the rest sit still, this is the difference between comparing one
-  folder and comparing all of them.
+  A shallow setting is expensive in a big tree. A change below the last level
+  it looks at takes the whole folder at that level with it - one changed file
+  deep inside a folder of 19,000 compares all 19,000, in both directions.
+  Following the change down costs a handful of quick requests instead.
 
-  Deeper is not automatically better: each level asks more questions, and past
-  a point asking costs more than looking. Anything it cannot work out - a name
-  it cannot decode safely, an answer it did not expect - falls back to
-  comparing that branch in full. A folder that has gone from the server is
-  named, so its counterpart here is compared and the deletion offered.
+  A folder the app has no record of yet - a new one, or one it never had a
+  reason to look into - is looked into all the same, together with everything
+  below it, so the whole branch is learned in one go. That run is slower and
+  says so ("N server folders looked at for the first time"); the next change
+  in that branch is narrowed to its own folder. To keep the check from ever
+  costing more than it saves, it makes at most 1,000 requests per pair and
+  run; whatever it does not reach is compared whole and looked at on a later
+  run.
 
-  For a tree where changes happen several folders down - documents filed by
-  year and month, say - raise it to 5 or 6. A level only costs anything where
-  something actually changed, so a deep setting is cheap on a quiet share.
+  Anything it cannot work out - a name it cannot decode safely, a folder the
+  server will not answer for - falls back to comparing that branch in full,
+  and a folder it could not look into is named in the log with what the server
+  answered. A folder that has gone from the server is named, so its
+  counterpart here is compared and the deletion offered.
+
+  The log says what each narrowed comparison covers:
+
+  ```
+  [Documents] comparing only what changed: 1 on the server
+        covers Alex/Documents/Courses/2026/Week 3 (only the files directly in it)
+  ```
 
   That setting is about the server. The Home Assistant side is narrowed too,
   and needs no setting: one walk of the local folder finds everything whose

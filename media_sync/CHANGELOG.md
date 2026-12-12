@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.8.0
+
+A change deep inside a big folder no longer compares the whole folder.
+
+- **The change check follows a change down to its folder.** It used to stop
+  two levels below the pair, so one changed file deep inside a large folder -
+  even a lock file an office program creates and deletes again - compared
+  every file of that folder, in both directions. It now follows the changed
+  folders down, one request each, and compares only the folder the change is
+  in. "How deep to look for changes" is how far it may follow. New installs
+  start at 10; an existing install keeps its setting - Home Assistant does
+  not change stored settings on an update - so if yours is still at 2, raise
+  it to 10 under the app's Advanced settings.
+- **A branch with no record yet is learned in one go**, and the log says so
+  ("N server folders looked at for the first time"). The next change there is
+  narrowed to its own folder.
+- **A budget of 1,000 requests per pair and run** keeps the check from ever
+  costing more than it saves; whatever it does not reach is compared whole.
+- **The log says what a narrowed comparison covers**, by folder name, and
+  names a folder the check could not look into, with what the server
+  answered. Both used to happen silently.
+
 ## 2.7.0
 
 The app's SSH key is easier to find, and SSH has a setup section of its own.

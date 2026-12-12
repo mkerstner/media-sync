@@ -99,7 +99,7 @@ SKIP_UNCHANGED="${SKIP_UNCHANGED:-1}"
 # taking a whole subtree. 0 is all-or-nothing at the pair root. Each level
 # costs a request per changed folder at that level, and narrows what has to be
 # compared afterwards.
-CHANGE_DEPTH="${CHANGE_DEPTH:-2}"
+CHANGE_DEPTH="${CHANGE_DEPTH:-10}"
 
 MEDIA_DIR="${MEDIA_DIR:-/media}"
 
@@ -220,6 +220,12 @@ PAIR_MARK="/tmp/media-sync.mark.$$"
 PAIR_TOP="/tmp/media-sync.top.$$"
 NARROW_FILE="/tmp/media-sync.narrow.$$"
 WHY_FILE="/tmp/media-sync.why.$$"
+# What a narrowed comparison covers, for the log, and the server folders the
+# change check looked at for the first time.
+COVER_FILE="/tmp/media-sync.cover.$$"
+NEW_DIRS_FILE="/tmp/media-sync.newdirs.$$"
+# The status of the change check's last folder request, for the log.
+PROPFIND_STATUS=""
 PAIR_ETAG=""
 PAIR_TOP_OK=0
 STORE_FRESH=0
@@ -621,6 +627,7 @@ cleanup() {
         "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" "$SCAN_FAILED_FILE" \
         "$INFO_FILE" "$SYNCED_BEFORE_FILE" \
         "$PAIR_MARK" "$PAIR_TOP" "$NARROW_FILE" "$WHY_FILE" \
+        "$COVER_FILE" "$NEW_DIRS_FILE" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
         /tmp/media-sync.errs.$$ 2>/dev/null
   true
@@ -1962,11 +1969,14 @@ record_pair_state() {   # $1 = label
 # safely - a slash or a control character hiding in a name, a broken escape -
 # comes back as an empty name, and the caller treats that child as changed.
 propfind_children() {   # $1 = folder below the WebDAV root, "" or ending in /
-  _pc="$(curl -sS -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
+  _pcb="/tmp/media-sync.pcbody.$$"
+  # The status is kept for the log, should the folder turn out unreadable.
+  PROPFIND_STATUS="$(curl -sS -o "$_pcb" -w '%{http_code}' \
+      -u "$WEBDAV_USER:$WEBDAV_PASS" -X PROPFIND -H 'Depth: 1' \
       -H "$PROPFIND_TYPE" --max-time 60 \
       --data '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>' \
-      "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null \
-    | awk '
+      "${WEBDAV_URL%/}/$(urlencode_path "$1")" 2>/dev/null)" || true
+  _pc="$(awk '
         BEGIN {
           QT = sprintf("%c", 34); BS = sprintf("%c", 92); TAB = sprintf("%c", 9)
           AP = sprintf("%c", 39); HEX = "0123456789abcdef"
@@ -2039,7 +2049,8 @@ propfind_children() {   # $1 = folder below the WebDAV root, "" or ending in /
             if (SEGS[i] == least + 1)
               print DIR[i] TAB decode(NAME[i]) TAB TAG[i]
         }
-      ')" || true
+      ' "$_pcb" 2>/dev/null)" || true
+  rm -f "$_pcb"
   [ -n "$_pc" ] || return 0
   printf '%b\n' "$_pc"
 }
@@ -2075,11 +2086,25 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
   _nxt="/tmp/media-sync.next.$$"
   _kids="/tmp/media-sync.kids.$$"
   printf '\n' > "$_lvl"
+  : > "$NEW_DIRS_FILE"
 
+  # The walk follows a change down, one request per folder, until it reaches
+  # the folder the change is in. CHANGE_DEPTH bounds how deep it goes and
+  # MAX_CHANGE_REQUESTS how many requests it makes; what either leaves
+  # unvisited is compared whole. Stopping at a fixed shallow depth instead
+  # meant one changed file deep in a big folder compared all of that folder.
   _depth="$CHANGE_DEPTH"
+  _asked=0
+  CHANGE_UNASKED=0
   while [ "$_depth" -gt 0 ] && [ -s "$_lvl" ]; do
     : > "$_nxt"
     while IFS= read -r _p; do
+      if [ -n "$_p" ] && [ "$_asked" -ge "$MAX_CHANGE_REQUESTS" ]; then
+        printf 'T\t%s\n' "${_p%/}"
+        CHANGE_UNASKED=$(( CHANGE_UNASKED + 1 ))
+        continue
+      fi
+      _asked=$(( _asked + 1 ))
       propfind_children "$2$_p" > "$_kids"
       if [ "$(head -n 1 "$_kids")" != "ok" ]; then
         if [ -z "$_p" ]; then
@@ -2087,13 +2112,15 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
           why "the server did not answer the change check"
           return 1
         fi
-        # This folder cannot be looked into, so all of it is compared.
+        # This folder cannot be looked into, so all of it is compared - and
+        # the log says so. Doing that silently hid why a run was slow.
+        log "[$1] could not look into ${_p%/} on the server ($(status_words "$PROPFIND_STATUS")) - all of it is compared" >&2
         printf 'T\t%s\n' "${_p%/}"
         continue
       fi
 
       sed 1d "$_kids" | P="$_p" STORE="$_known" SEEN="$SEEN_FILE" GONE="$GONE_FILE" \
-          NEXT="$_nxt" awk -F "$TAB" -v depth="$_depth" '
+          NEXT="$_nxt" NEW="$NEW_DIRS_FILE" awk -F "$TAB" -v depth="$_depth" '
         BEGIN {
           OFS = FS
           p = ENVIRON["P"]
@@ -2118,6 +2145,11 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
           now[key] = 1
           print p key, $3 >> seen
           if ((key in was) && was[key] == $3) next
+          # Not on record yet: looked into all the same, so that the whole
+          # branch is learned in one go and the next change there narrows.
+          # Comparing it whole and learning one level per run would cost one
+          # big comparison per level instead.
+          if (!(key in was)) print p key >> ENVIRON["NEW"]
           if (depth > 1) print p key >> nxt
           else print "T", p $2
         }
@@ -2248,6 +2280,19 @@ retry_entries() {   # $1 = pair name
 # Most folders worth naming. Past this the entries are rolled up to their
 # parent folders, a level at a time, until they fit.
 MAX_NARROW_DIRS="${MAX_NARROW_DIRS:-200}"
+# Most folder requests the change check makes per pair and run. It follows a
+# change down one request per folder, so a big change - or a first look at a
+# branch it has no record of - could otherwise cost more than comparing.
+# Whatever the budget does not reach is compared whole.
+MAX_CHANGE_REQUESTS="${MAX_CHANGE_REQUESTS:-1000}"
+
+# What a request's status means, for the log.
+status_words() {   # $1 = HTTP status, or 000 when there was no answer
+  case "$1" in
+    ""|000) echo "no answer" ;;
+    *)      echo "HTTP $1" ;;
+  esac
+}
 
 # Make entry paths safe to put in a filter rule. Characters a filter reads as
 # wildcards are escaped. Anything outside plain ASCII becomes a wildcard
@@ -2282,8 +2327,11 @@ rule_safe() {   # entries on stdin
 # folders than are worth naming; the caller compares everything then.
 emit_rules() {   # $1 = file of entries
   rule_safe < "$1" > "$1.safe"
+  : > "$1.cover"
   _er=0
-  awk -F "$TAB" -v cap="$MAX_NARROW_DIRS" '
+  # The rules need names escaped; what is covered is told with the real ones,
+  # read line for line from the original - rule_safe keeps the lines.
+  RAW="$1" COVER="$1.cover" awk -F "$TAB" -v cap="$MAX_NARROW_DIRS" '
     function depth(p,   a) { return (p == "") ? 0 : split(p, a, "/") }
     function prefix(p, d,   a, n, i, out) {
       n = split(p, a, "/")
@@ -2293,12 +2341,15 @@ emit_rules() {   # $1 = file of entries
     }
     function parent(p) { return match(p, "/[^/]*$") ? substr(p, 1, RSTART - 1) : "" }
     {
+      if ((getline raw < ENVIRON["RAW"]) <= 0) raw = $0
+      split(raw, rf, FS); r = rf[2]
+      sub("^/+", "", r); sub("/+$", "", r)
       k = $1; p = $2
       sub("^/+", "", p); sub("/+$", "", p)
       if (k == "T" && p == "") whole = 1
       if (k == "F" && p == "") next
       if (k != "T" && k != "F" && k != "E") next
-      n++; K[n] = k; P[n] = p
+      n++; K[n] = k; P[n] = p; R[n] = r
     }
     END {
       if (whole) exit 2
@@ -2307,11 +2358,11 @@ emit_rules() {   # $1 = file of entries
       for (d = deepest; ; d--) {
         split("", seen); split("", tree); m = 0
         for (i = 1; i <= n; i++) {
-          k = K[i]; p = P[i]
-          if (depth(p) > d) { p = prefix(p, d); k = "T" }
+          k = K[i]; p = P[i]; r = R[i]
+          if (depth(p) > d) { p = prefix(p, d); r = prefix(r, d); k = "T" }
           if ((k SUBSEP p) in seen) continue
           seen[k, p] = 1
-          m++; MK[m] = k; MP[m] = p
+          m++; MK[m] = k; MP[m] = p; MR[m] = r
           if (k == "T") tree[p] = 1
         }
         # Anything inside a folder that is already taken whole adds nothing.
@@ -2333,6 +2384,7 @@ emit_rules() {   # $1 = file of entries
       for (i = 1; i <= m; i++) {
         if (!KEEP[i]) continue
         k = MK[i]; p = MP[i]
+        printf "%s\t%s\n", k, MR[i] > ENVIRON["COVER"]
         if (k == "T")      { print "+ /" p "/"; print "+ /" p "/**" }
         else if (k == "F") { print "+ /" p "/"; print "+ /" p "/*" }
         else               { print "+ /" p; print "+ /" p "/"; print "+ /" p "/**" }
@@ -2383,7 +2435,8 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
 
   _ent="/tmp/media-sync.entries.$$"
   : > "$_ent"
-  _here=0; _there=0; _wait=0; _again=0
+  : > "$COVER_FILE"
+  _here=0; _there=0; _wait=0; _again=0; _first=0
 
   if local_changed "$_stamp" "$3"; then
     local_entries "$_stamp" "$3" "$(pair_top "$1")" > "$_ent.part" \
@@ -2412,6 +2465,11 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
       }
     ' "$_ent.part")"
     cat "$_ent.part" >> "$_ent"
+    _first="$(grep -c . "$NEW_DIRS_FILE" 2>/dev/null || true)"
+    [ -n "$_first" ] || _first=0
+    if [ "$CHANGE_UNASKED" -gt 0 ]; then
+      log "[$1] the change check stopped after $MAX_CHANGE_REQUESTS folder requests - $CHANGE_UNASKED folder(s) not looked into are compared whole" >&2
+    fi
   fi
 
   pending_entries "$1" > "$_ent.part"
@@ -2425,7 +2483,36 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
 
   _nr=0
   emit_rules "$_ent" || _nr=$?
-  rm -f "$_ent"
+  # What the comparison covers, at most five folders by name. A folder on the
+  # way to a deeper one is in only for the files directly inside it, so it
+  # is left out here - as it is from the count above.
+  if [ "$_nr" -eq 0 ]; then
+    if [ -s "$_ent.cover" ]; then
+      sort -t "$TAB" -k2 "$_ent.cover" | awk -F "$TAB" '
+        { n++; K[n] = $1; P[n] = $2 }
+        END {
+          shown = 0; more = 0
+          for (i = 1; i <= n; i++) {
+            below = 0
+            for (j = 1; j <= n; j++)
+              if (j != i && substr(P[j], 1, length(P[i]) + 1) == P[i] "/") { below = 1; break }
+            if (below) continue
+            if (shown == 5) { more++; continue }
+            s = P[i]
+            if (K[i] == "F") s = s " (only the files directly in it)"
+            else if (K[i] == "E") s = s " (gone)"
+            out = out (out == "" ? "" : ", ") s
+            shown++
+          }
+          if (more) out = out ", and " more " more"
+          print out
+        }
+      ' > "$COVER_FILE"
+    else
+      echo "only the files at the top of the pair" > "$COVER_FILE"
+    fi
+  fi
+  rm -f "$_ent" "$_ent.cover"
   case "$_nr" in
     0) ;;
     2) why "a change covers the whole pair"; return 1 ;;
@@ -2438,6 +2525,7 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
   [ "$_there" -gt 0 ] && _sum="${_sum:+$_sum, }$_there on the server"
   [ "$_wait" -gt 0 ]  && _sum="${_sum:+$_sum, }$_wait item(s) waiting for a decision"
   [ "$_again" -gt 0 ] && _sum="${_sum:+$_sum, }$_again that did not go through last time"
+  [ "$_first" -gt 0 ] && _sum="${_sum:+$_sum, }$_first server folder(s) looked at for the first time"
   why "${_sum:-only the top of the pair changed}"
   return 0
 }
@@ -2975,6 +3063,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   if recording_on && [ "$FULL" -eq 0 ]; then
     if narrow_pair "$name" "$rpath" "$lpath" > "$NARROW_FILE"; then
       log "[$name] comparing only what changed: $(cat "$WHY_FILE")"
+      [ -s "$COVER_FILE" ] && log "      covers $(cat "$COVER_FILE")"
       cat "$NARROW_FILE" >> "$FILTER_FILE"
       printf -- '- **\n' >> "$FILTER_FILE"
     else
