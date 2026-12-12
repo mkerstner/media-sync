@@ -226,6 +226,8 @@ COVER_FILE="/tmp/media-sync.cover.$$"
 NEW_DIRS_FILE="/tmp/media-sync.newdirs.$$"
 # The status of the change check's last folder request, for the log.
 PROPFIND_STATUS=""
+# The pair's own excludes, for the change check to skip what the sync skips.
+PAIR_EXCLUDES=""
 PAIR_ETAG=""
 PAIR_TOP_OK=0
 STORE_FRESH=0
@@ -651,11 +653,14 @@ confirm() {
   case "$_ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
-# strip blank lines, comments and stray whitespace from a config list
+# Strip blank lines, comments and stray whitespace from a config list. A
+# comment is a "#" on its own or followed by a space. Any "#" at all used to
+# count, and that dropped real folder names - Synology's #recycle and
+# #snapshot among the default excludes - so those folders were synced.
 clean_list() {
   printf '%s\n' "$1" \
     | sed 's/[[:space:]]*$//; s/^[[:space:]]*//' \
-    | grep -v '^$' | grep -v '^#' || true
+    | grep -v '^$' | grep -v '^#$' | grep -v '^#[[:space:]]' || true
 }
 
 SSH_OPTS="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$KNOWN_HOSTS -o ConnectTimeout=20"
@@ -2087,6 +2092,14 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
   _kids="/tmp/media-sync.kids.$$"
   printf '\n' > "$_lvl"
   : > "$NEW_DIRS_FILE"
+  # What the sync leaves out, the change check leaves out too: a folder the
+  # pair excludes changes nothing the pair syncs. Looking into it anyway
+  # cost requests on every change there, and named it as compared.
+  _excl="/tmp/media-sync.excl.$$"
+  {
+    clean_list "$(printf '%s' "$PAIR_EXCLUDES" | tr ',' '\n')"
+    clean_list "$EXCLUDE_PATTERNS"
+  } | sed 's#/*$##' | grep -v '^$' > "$_excl" || true
 
   # The walk follows a change down, one request per folder, until it reaches
   # the folder the change is in. CHANGE_DEPTH bounds how deep it goes and
@@ -2108,7 +2121,7 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
       propfind_children "$2$_p" > "$_kids"
       if [ "$(head -n 1 "$_kids")" != "ok" ]; then
         if [ -z "$_p" ]; then
-          rm -f "$_lvl" "$_nxt" "$_kids"
+          rm -f "$_lvl" "$_nxt" "$_kids" "$_excl"
           why "the server did not answer the change check"
           return 1
         fi
@@ -2120,9 +2133,64 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
       fi
 
       sed 1d "$_kids" | P="$_p" STORE="$_known" SEEN="$SEEN_FILE" GONE="$GONE_FILE" \
-          NEXT="$_nxt" NEW="$NEW_DIRS_FILE" awk -F "$TAB" -v depth="$_depth" '
+          NEXT="$_nxt" NEW="$NEW_DIRS_FILE" EXCL="$_excl" awk -F "$TAB" -v depth="$_depth" '
+        # An exclude pattern as a regular expression, read the way rclone
+        # reads it: * within a name, ** across names, ? one character, [...]
+        # a class, {a,b} alternatives, a backslash escaping what follows.
+        function literal(c) {
+          if (c == BS) return BS BS
+          if (c == "^") return BS c
+          if (index(".+()|$", c) > 0) return "[" c "]"
+          return c
+        }
+        function glob(g,   out, i, c, j, cls, alt, parts, m, k, s) {
+          out = ""
+          for (i = 1; i <= length(g); i++) {
+            c = substr(g, i, 1)
+            if (c == "*") {
+              if (substr(g, i + 1, 1) == "*") { out = out ".*"; i++ }
+              else out = out "[^/]*"
+            } else if (c == "?") {
+              out = out "[^/]"
+            } else if (c == "[" && (j = index(substr(g, i + 1), "]")) > 0) {
+              cls = substr(g, i + 1, j - 1)
+              if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
+              out = out "[" cls "]"; i += j
+            } else if (c == "{" && (j = index(substr(g, i + 1), "}")) > 0) {
+              alt = substr(g, i + 1, j - 1)
+              m = split(alt, parts, ",")
+              s = ""
+              for (k = 1; k <= m; k++) s = s (k > 1 ? "|" : "") glob(parts[k])
+              out = out "(" s ")"; i += j
+            } else if (c == BS && i < length(g)) {
+              i++; out = out literal(substr(g, i, 1))
+            } else if (c == "[" || c == "{" || c == "}") {
+              out = out "[" c "]"
+            } else {
+              out = out literal(c)
+            }
+          }
+          return out
+        }
+        # A leading / ties a pattern to the top of the pair; otherwise it
+        # matches the end of the path, at a whole name.
+        function excluded(path,   i) {
+          for (i = 1; i <= ne; i++) {
+            if (ANCH[i]) { if (path ~ ("^" RE[i] "$")) return 1 }
+            else if (path ~ ("(^|/)" RE[i] "$")) return 1
+          }
+          return 0
+        }
         BEGIN {
           OFS = FS
+          BS = sprintf("%c", 92)
+          while ((getline e < ENVIRON["EXCL"]) > 0) {
+            ne++
+            ANCH[ne] = (substr(e, 1, 1) == "/")
+            sub("^/+", "", e)
+            RE[ne] = glob(e)
+          }
+          close(ENVIRON["EXCL"])
           p = ENVIRON["P"]
           seen = ENVIRON["SEEN"]; gone = ENVIRON["GONE"]; nxt = ENVIRON["NEXT"]
           here = p; sub("/$", "", here)
@@ -2143,6 +2211,7 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
         {
           key = $2 "/"
           now[key] = 1
+          if (excluded(p $2)) next
           print p key, $3 >> seen
           if ((key in was) && was[key] == $3) next
           # Not on record yet: looked into all the same, so that the whole
@@ -2159,8 +2228,9 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
           if (unreadable) print "T", here
           for (k in was) {
             if (k in now) continue
-            print p k >> gone
             g = k; sub("/$", "", g)
+            if (excluded(p g)) continue
+            print p k >> gone
             print "E", p g
           }
         }
@@ -2169,6 +2239,8 @@ server_entries() {   # $1 = label, $2 = pair root below the WebDAV root
     mv "$_nxt" "$_lvl"
     _depth=$(( _depth - 1 ))
   done
+
+  rm -f "$_excl"
 
   # Whatever the walk still held when it ran out of depth.
   while IFS= read -r _p; do
@@ -3028,6 +3100,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   log "[$name] remote is $remote"
 
   build_filter "$pair_excl"
+  PAIR_EXCLUDES="$pair_excl"
   [ "$MODE" = "sync" ] && mkdir -p "$lpath"
   PAIR_FAILED=0
   # When the pair was last in step, before this run - the start of what the

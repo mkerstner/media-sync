@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.8.1
+
+- **The change check skips what the sync excludes.** It followed changes into
+  folders the pair leaves out - such as a `Media` folder excluded from a pair
+  over the whole share, or the `.DAV` folders of the general excludes - asking
+  the server about each of them and naming them as compared. Changes there
+  change nothing the pair syncs, so they are now neither looked into nor
+  recorded nor reported, and a pair whose only change is in an excluded folder
+  compares nothing but its top-level files. The patterns are read the way the
+  sync reads them: anchored with a leading `/` or matched anywhere, with `*`,
+  `**`, `?`, `[...]` and `{a,b}`.
+- **Excludes that start with `#` work.** Every line starting with `#` was taken
+  for a comment, so Synology's `#recycle/` and `#snapshot/` from the default
+  excludes - and any of your own starting with `#` - never reached the sync,
+  and those folders were synced. Only a `#` on its own or followed by a space
+  is a comment now. If such folders were synced before, they now stay where
+  they are on both sides and are no longer kept in step.
+
 ## 2.8.0
 
 A change deep inside a big folder no longer compares the whole folder.

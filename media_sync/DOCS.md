@@ -404,6 +404,13 @@ bandwidth, and the things that help are the ones that reduce or overlap them:
   answered. A folder that has gone from the server is named, so its
   counterpart here is compared and the deletion offered.
 
+  Folders the sync leaves out are left out of the check too - the pair's own
+  excludes and the general ones alike, read the same way the sync reads them.
+  A pair that excludes a folder holding another pair (such as a "Documents"
+  pair over the whole share that excludes `/Media/`) is therefore not
+  disturbed by changes in that folder: an upload there changes nothing the
+  pair syncs.
+
   The log says what each narrowed comparison covers:
 
   ```
