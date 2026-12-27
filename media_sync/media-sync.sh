@@ -49,8 +49,8 @@ USAGE
 # ============================================================================
 # The remote server to synchronize with. REMOTE_BASE is the path the remote
 # side of each pair below is relative to; leave it empty for the login's home
-# directory. A Hetzner Storage Box, for example, would be reached with
-# REMOTE_HOST=<user>.your-storagebox.de, REMOTE_USER=<user>, REMOTE_PORT=23.
+# directory. A NAS, for example, would be reached with
+# REMOTE_HOST=nas.example.com, REMOTE_USER=<user>, REMOTE_PORT=22.
 REMOTE_USER="${REMOTE_USER:-}"
 REMOTE_HOST="${REMOTE_HOST:-}"
 REMOTE_PORT="${REMOTE_PORT:-22}"
@@ -94,6 +94,10 @@ WEBDAV_HTTP1="${WEBDAV_HTTP1:-1}"
 # meaningful over WebDAV, where finding that out any other way means listing
 # the whole tree one directory at a time.
 SKIP_UNCHANGED="${SKIP_UNCHANGED:-1}"
+# What happens to a file that is new on one side. copy: it goes to the other
+# side without asking. ask: it waits in the review, as deletions always do.
+NEW_FILES="${NEW_FILES:-ask}"
+case "$NEW_FILES" in copy|ask) ;; *) NEW_FILES=ask ;; esac
 
 # How far to follow the change check down the folder tree before giving up and
 # taking a whole subtree. 0 is all-or-nothing at the pair root. Each level
@@ -196,6 +200,21 @@ SCAN_FAILED_FILE="/tmp/media-sync.scanfailed.$$"
 # last known to be in step before this run began.
 INFO_FILE="/tmp/media-sync.info.$$"
 SYNCED_BEFORE_FILE="/tmp/media-sync.syncedbefore.$$"
+# Telling new files from deleted ones, see open_known. For the pair at hand:
+# what the comparison said about each file, what the local folder held before
+# anything moved, the new files to copy, which folders were compared, and
+# which could not be read. For the run: why each item is in the review.
+SIDES_FILE="/tmp/media-sync.sides.$$"
+SNAP_FILE="/tmp/media-sync.snap.$$"
+ADDED_FILE="/tmp/media-sync.added.$$"
+AREA_FILE="/tmp/media-sync.area.$$"
+BAD_DIRS_FILE="/tmp/media-sync.baddirs.$$"
+REASON_FILE="/tmp/media-sync.reason.$$"
+KNOWN_FILE=""; KNOWN_ID=""; KNOWN_OK=0; SNAP_OK=0
+AREA_ALL=1; AREA_TOP=1
+# Whether the last comparison got to its end, and the last transfer through.
+SCAN_COMPLETE=0
+TRANSFER_OK=0
 # Paths the review has not answered for yet. Until it does, neither side may
 # act on them. Copying one back would undo the very deletion the review is
 # asking about, and a later "delete it on the other side" would then leave the
@@ -628,6 +647,8 @@ cleanup() {
         "$HOLD_FILE" "$FILTER_FILE.hold" \
         "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" "$SCAN_FAILED_FILE" \
         "$INFO_FILE" "$SYNCED_BEFORE_FILE" \
+        "$SIDES_FILE" "$SNAP_FILE" "$ADDED_FILE" "$AREA_FILE" \
+        "$BAD_DIRS_FILE" "$REASON_FILE" \
         "$PAIR_MARK" "$PAIR_TOP" "$NARROW_FILE" "$WHY_FILE" \
         "$COVER_FILE" "$NEW_DIRS_FILE" \
         /tmp/media-sync.rmlist.$$ /tmp/media-sync.rmrc.$$ \
@@ -689,6 +710,7 @@ mkdir -p "$(dirname "$STATE_FILE")"
 : > "$CHANGES_FILE"
 if [ -s "$PENDING_TSV" ]; then cp "$PENDING_TSV" "$PREV_PENDING"; else : > "$PREV_PENDING"; fi
 : > "$SYNCED_BEFORE_FILE"
+: > "$REASON_FILE"
 # Whether xargs can take names separated by NUL, which any name can be.
 if printf 'x\000' | xargs -0 -r true >/dev/null 2>&1; then XARGS0=1; else XARGS0=0; fi
 LAST_SUCCESS="$(prev_field last_success)"
@@ -885,7 +907,7 @@ _rsync_filter() {   # $1 = comma-separated excludes for this pair
   fi
 }
 
-# The settings are written in rsync's vocabulary, where excluding "Anna"
+# The settings are written in rsync's vocabulary, where excluding "Drafts"
 # excludes the folder and everything inside it. rclone reads the same leading
 # "+" and "-" but treats a bare name as a *file* pattern, so the same line
 # silently matches nothing and the folder syncs anyway. Every pattern is
@@ -941,9 +963,17 @@ transport_sync() {   # $1 = source, $2 = destination, $3 = delete option
 # deleting files that are present on the other side after all. rclone's own
 # sync refuses to delete when a listing failed; this path reaches deletion
 # through "check" and "deletefile" instead, so it has to refuse for itself.
-scan_deletes() {   # $1 = source, $2 = destination
+#
+# With "both" as the third argument (WebDAV only) it says how every file
+# compares instead, one per line after a mark: "= " the same on both sides,
+# "* " different, "+ " only in the source, "- " only in the destination,
+# "! " could not be compared. One walk then answers for both directions.
+scan_deletes() {   # $1 = source, $2 = destination, $3 = both (optional)
   : > "$SCAN_FAILED_FILE"
   : > "$UNREADABLE_FILE"
+  SCAN_COMPLETE=0
+  if [ "${3:-}" = "both" ]; then _scan_say=--combined; _scan_mark=2
+  else _scan_say=--missing-on-src; _scan_mark=0; fi
 
   if [ "$PROTOCOL" = "webdav" ]; then
     # --missing-on-src is exactly this question, so there is no output format
@@ -975,7 +1005,7 @@ scan_deletes() {   # $1 = source, $2 = destination
     # -v and the debug level hand over the stream untouched, for the times
     # when what rclone said matters more than how it reads.
     case "$VERBOSITY" in files|debug) _scan_raw=1 ;; *) _scan_raw=0 ;; esac
-    rclone check "$1" "$2" --size-only --missing-on-src - \
+    rclone check "$1" "$2" --size-only "$_scan_say" - \
         --filter-from "$FILTER_FILE" $RCLONE_NET --stats 30s \
         --stats-log-level NOTICE < /dev/null 2>&1 >"$_scan_out" \
       | tee "$_scan_err" \
@@ -1065,17 +1095,23 @@ scan_deletes() {   # $1 = source, $2 = destination
         "$_scan_err" 2>/dev/null \
       | head -n 1 | sed 's/^[^ ]* [^ ]* ERROR : //' > "$SCAN_FAILED_FILE" || true
 
+    # rclone closes with a count of the differences, none included. Without
+    # that line it did not get to the end, and a file it does not mention may
+    # simply not have been reached.
+    if grep -q ' differences found' "$_scan_err" 2>/dev/null; then SCAN_COMPLETE=1; fi
+
     if [ -s "$SCAN_FAILED_FILE" ]; then
       :
     elif [ -s "$UNREADABLE_FILE" ]; then
       # Drop the unreadable folders and everything below them. Compared by
       # length rather than by pattern, so a name holding regex punctuation is
       # matched as the literal text it is.
-      awk '
+      awk -v mark="$_scan_mark" '
         NR == FNR { if ($0 != "") dirs[++n] = $0; next }
         {
+          path = substr($0, mark + 1)
           for (i = 1; i <= n; i++)
-            if ($0 == dirs[i] || substr($0, 1, length(dirs[i]) + 1) == dirs[i] "/")
+            if (path == dirs[i] || substr(path, 1, length(dirs[i]) + 1) == dirs[i] "/")
               next
           print
         }
@@ -1308,6 +1344,7 @@ humanize() {
       if (match(line, /^.*: /)) {
         path = substr(line, 1, RLENGTH - 2)
         act  = substr(line, RLENGTH + 1)
+        sub(/^Multi-thread /, "", act)
         if (index(act, "Copied (new)") == 1)                   verb = "new"
         else if (index(act, "Copied (replaced existing)") == 1) verb = "updated"
         else if (index(act, "Updated modification time") == 1)  verb = "timestamp"
@@ -1368,6 +1405,8 @@ tally() {   # $1 = label, $2 = captured raw transfer output
       if (!match(line, /^.*: /)) next
       path = substr(line, 1, RLENGTH - 2)
       act  = substr(line, RLENGTH + 1)
+      # A big file goes in several streams at once, and says so first.
+      sub(/^Multi-thread /, "", act)
       if (index(act, "Copied (new)") == 1)                    rec("new", path)
       else if (index(act, "Copied (replaced existing)") == 1) rec("updated", path)
       else if (index(act, "Updated modification time") == 1)  rec("timestamp", path)
@@ -1508,16 +1547,28 @@ apply_holds() {
 # it. Deletions on the remote side were reported - the pull scan runs first -
 # and then put back by the push.
 #
-# The confirmation this step arrives at is left in DEL_OPT for the transfer.
-scan_one_way() {   # $1 = label, $2 = source, $3 = destination
-  label="$1"; src="$2"; dst="$3"
-  DEL_OPT=""
+# Over WebDAV one comparison answers for both directions (compare_pair), and
+# this only picks out its own half; rsync has to be asked once each way.
+#
+# What is new is taken out first and copied, where the settings and the run
+# allow it. The rest - deletions, and anything that cannot be told - is asked
+# about. The confirmation this step arrives at is left in DEL_OPT for the
+# transfer.
+compare_pair() {   # $1 = pair name, $2 = remote, $3 = local path
+  [ "$CHECK_DELETES" -eq 1 ] && [ "$PROTOCOL" = "webdav" ] || return 0
+  label="$1"
+  log "[$1] comparing both sides..."
+  scan_deletes "$2" "$3" both > "$SIDES_FILE"
+  if [ "$DO_PULL" -eq 0 ]; then scan_answered "$1" "$1 push" || true
+  elif [ "$DO_PUSH" -eq 0 ]; then scan_answered "$1" "$1 pull" || true
+  else scan_answered "$1" "$1 pull" "$1 push" || true
+  fi
+}
 
-  [ "$CHECK_DELETES" -eq 1 ] || return 0
-
-  log "[$label] looking for items that exist on one side only..."
-  dels="$(scan_deletes "$src" "$dst")"
-
+# Whether the comparison got an answer, saying so in the log when it did not
+# or only in part. What it could not look at stays in the review.
+scan_answered() {   # $1 = how the log names it, $2... = the labels it was for
+  _tag="$1"; shift
   # The server would not list the pair at all. An empty answer then means
   # nothing - it is not "nothing is missing" - so the review keeps what it was
   # waiting on, the pair is not synced this time, and the next run tries again.
@@ -1526,27 +1577,61 @@ scan_one_way() {   # $1 = label, $2 = source, $3 = destination
   if [ -s "$SCAN_FAILED_FILE" ]; then
     RUN_HAD_ERRORS=1
     PAIR_FAILED=1
-    log "[$label] the server would not list this pair: $(head -n 1 "$SCAN_FAILED_FILE")"
-    carry_pending "$label"
-    return 0
+    log "[$_tag] the server would not list this pair: $(head -n 1 "$SCAN_FAILED_FILE")"
+    for _for in "$@"; do carry_pending "$_for"; done
+    return 1
   fi
 
   if [ -s "$UNREADABLE_FILE" ]; then
     RUN_HAD_ERRORS=1
     _bad="$(wc -l < "$UNREADABLE_FILE" | tr -d ' ')"
-    log "[$label] $_bad folder(s) could not be read, so what is inside them is unknown:"
+    log "[$_tag] $_bad folder(s) could not be read, so what is inside them is unknown:"
     head -n 10 "$UNREADABLE_FILE" | sed 's/^/      /'
     [ "$_bad" -gt 10 ] && log "      ... and $(( _bad - 10 )) more"
-    log "[$label] nothing inside them is offered for deletion until they can be read"
+    log "[$_tag] nothing inside them is offered for deletion until they can be read"
     cat "$UNREADABLE_FILE" >> "$RETRY_FILE"
+    cat "$UNREADABLE_FILE" >> "$BAD_DIRS_FILE"
     # What was waiting inside them stays waiting. rsync cannot say which
     # folder it failed on in terms of the pair, so there the whole list stays.
-    if [ "$PROTOCOL" = "webdav" ]; then
-      carry_pending "$label" "$UNREADABLE_FILE"
-    else
-      carry_pending "$label"
-    fi
+    for _for in "$@"; do
+      if [ "$PROTOCOL" = "webdav" ]; then
+        carry_pending "$_for" "$UNREADABLE_FILE"
+      else
+        carry_pending "$_for"
+      fi
+    done
   fi
+  return 0
+}
+
+scan_one_way() {   # $1 = label, $2 = source, $3 = destination
+  label="$1"; src="$2"; dst="$3"
+  DEL_OPT=""
+
+  [ "$CHECK_DELETES" -eq 1 ] || return 0
+
+  # A pull finds what only the local side has, a push what only the server has.
+  case "$label" in *" pull") _side_mark="- " ;; *) _side_mark="+ " ;; esac
+  if [ "$PROTOCOL" = "webdav" ]; then
+    [ "$PAIR_FAILED" -eq 0 ] || return 0
+    dels="$(MARK="$_side_mark" awk '
+      substr($0, 1, 2) == ENVIRON["MARK"] { print substr($0, 3) }
+    ' "$SIDES_FILE")"
+  else
+    log "[$label] looking for items that exist on one side only..."
+    dels="$(scan_deletes "$src" "$dst")"
+    scan_answered "$label" "$label" || return 0
+    [ -z "$dels" ] || printf '%s\n' "$dels" | sed "s/^/$_side_mark/" >> "$SIDES_FILE"
+  fi
+
+  [ -n "$dels" ] || return 0
+
+  _one="/tmp/media-sync.onesided.$$"
+  _act="$(new_file_action)"
+  printf '%s\n' "$dels" > "$_one"
+  dels="$(split_new "$label" "$_one" "$_act")"
+  if [ -s "$_one.new" ]; then announce_new "$label" "$_one.new" "$_act"; fi
+  rm -f "$_one" "$_one.new"
 
   [ -n "$dels" ] || return 0
 
@@ -1588,6 +1673,7 @@ scan_one_way() {   # $1 = label, $2 = source, $3 = destination
 
 transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
   label="$1"; src="$2"; dst="$3"; del_opt="$4"
+  TRANSFER_OK=0
 
   [ "$SCAN_ONLY" -eq 1 ] && return 0
 
@@ -1653,6 +1739,7 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
   fi
   rm -f "$_rsync_out"
 
+  if [ "$_status" -eq 0 ]; then TRANSFER_OK=1; fi
   if [ "$_status" -ne 0 ]; then
     if [ "$PROTOCOL" = "webdav" ]; then _tool=rclone; else _tool=rsync; fi
     # A failure that names the items it could not handle is not the same as
@@ -1714,6 +1801,338 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
     fi
   fi
   rm -f "$_errs" "$_ops"
+}
+
+# ---- telling new files from deleted ones ------------------------------------
+# A file on one side only was either added there or deleted on the other side,
+# and nothing about the file itself says which: uploads usually keep the date
+# a file was made, so an old date proves nothing. What does say it is whether
+# the file has ever been on both sides. So each pair keeps the names of the
+# files it has seen on both:
+#
+#   .known-<pair>   a header naming the two folders, then one path per line
+#
+#   not on the list   it was added          copied to the other side
+#   on the list       it was deleted there  waits in the review
+#   no list yet       cannot be told        waits in the review
+#
+# Being wrong costs a question too many, or brings a deleted file back. It
+# never deletes anything: the list only decides what is copied and what is
+# asked about. A list made for other folders - the pair was pointed somewhere
+# else - does not count, and a new one is started.
+pair_known() { printf '%s/.known-%s' "$STATE_DIR" "$(pair_key "$1")"; }
+
+# Every file below a local folder, relative to it. Fails when any part of the
+# folder could not be read, since a list with holes proves nothing.
+local_files() {   # $1 = local path, ending in /
+  _lf="/tmp/media-sync.files.$$"
+  _lfs=0
+  find "$1" \( -type f -o -type l \) -print > "$_lf" 2>/dev/null || _lfs=1
+  BASE="$1" awk '
+    BEGIN { base = ENVIRON["BASE"] }
+    substr($0, 1, length(base)) == base { print substr($0, length(base) + 1) }
+  ' "$_lf"
+  rm -f "$_lf"
+  return "$_lfs"
+}
+
+# As a pair starts: whether its list can be used, and - when there is none, or
+# over SSH, where the comparison does not name the files that match - what the
+# local folder holds before anything is moved.
+open_known() {   # $1 = pair name, $2 = remote, $3 = local path
+  KNOWN_FILE="$(pair_known "$1")"
+  if [ "$PROTOCOL" = "webdav" ]; then _where="$WEBDAV_URL"; else _where=""; fi
+  KNOWN_ID="#known1$TAB$PROTOCOL$TAB$_where$TAB$2$TAB$3"
+  KNOWN_OK=0; SNAP_OK=0
+  : > "$SNAP_FILE"; : > "$SIDES_FILE"; : > "$ADDED_FILE"; : > "$AREA_FILE"
+  : > "$BAD_DIRS_FILE"
+  AREA_ALL=1; AREA_TOP=1; SCAN_COMPLETE=0
+  if [ -f "$KNOWN_FILE" ] && [ "$(head -n 1 "$KNOWN_FILE")" = "$KNOWN_ID" ]; then
+    KNOWN_OK=1
+  fi
+  [ "$MODE" = "sync" ] && [ -d "$3" ] || return 0
+  if [ "$KNOWN_OK" -eq 0 ] || [ "$PROTOCOL" != "webdav" ]; then
+    local_files "$3" > "$SNAP_FILE" && SNAP_OK=1
+  fi
+  return 0
+}
+
+# What becomes of the new files of one direction. Copying them takes a run
+# that goes both ways: they sit on the side the direction copies *to*, so it
+# is the opposite direction that moves them.
+#
+#   copy    the other direction of this run copies them
+#   leave   this run goes one way only and cannot, so they stay where they are
+#   ask     they wait in the review - as set, or because deletion protection
+#           is off and a one-way run is meant to make its target match
+new_file_action() {
+  if [ "$NEW_FILES" != "copy" ]; then echo ask
+  elif [ "$DO_PULL" -eq 1 ] && [ "$DO_PUSH" -eq 1 ]; then echo copy
+  elif [ "$ASSUME_YES" -eq 1 ]; then echo ask
+  else echo leave
+  fi
+}
+
+# Take the new files out of what is on one side only. Prints what is left -
+# deletions, and anything that cannot be told - notes the new ones in
+# ADDED_FILE, and why each remaining item is there in REASON_FILE: "gone" when
+# it was on both sides before, "new" when it was not, nothing when unknown.
+#
+# An item the review already holds without knowing why stays there until it is
+# answered for. One it holds as new - from a time when new files were asked
+# about - is let go once they are to be copied.
+split_new() {   # $1 = label, $2 = file of paths, $3 = copy, leave or ask
+  [ "$PROTOCOL" = "webdav" ] && _dirs=0 || _dirs=1
+  : > "$2.new"
+  LABEL="$1" ACTION="$3" OKAY="$KNOWN_OK" DIRS="$_dirs" KNOWN="$KNOWN_FILE" \
+  PREV="$PREV_PENDING" INFO="$PENDING_INFO" NEW="$2.new" WHY="$REASON_FILE" \
+  awk '
+    BEGIN {
+      TAB = sprintf("%c", 9)
+      label = ENVIRON["LABEL"]; okay = ENVIRON["OKAY"] == "1"
+      take = ENVIRON["ACTION"] != "ask"; dirs = ENVIRON["DIRS"] == "1"
+      if (okay) {
+        getline l < ENVIRON["KNOWN"]
+        while ((getline l < ENVIRON["KNOWN"]) > 0) {
+          known[l] = 1
+          # rsync names folders as well, so it has to be known which folders
+          # held something that was on both sides.
+          if (dirs) while (match(l, "/[^/]*$")) {
+            l = substr(l, 1, RSTART - 1)
+            if ((l "/") in known) break
+            known[l "/"] = 1
+          }
+        }
+        while ((getline l < ENVIRON["PREV"]) > 0) {
+          split(l, f, TAB); if (f[1] == label) waiting[f[3]] = 1
+        }
+        while ((getline l < ENVIRON["INFO"]) > 0) {
+          split(l, f, TAB); if (f[1] == label) held[f[2]] = f[8]
+        }
+      }
+    }
+    function why(p) {
+      if (!okay) return ""
+      if (p in known) return "gone"
+      if ((p in waiting) && held[p] != "new") return ""
+      return "new"
+    }
+    # Note every folder on the way to a path.
+    function above(p, set) {
+      while (match(p, "/[^/]*$")) { p = substr(p, 1, RSTART - 1); set[p "/"] = 1 }
+    }
+    $0 == "" { next }
+    {
+      n++; P[n] = $0
+      if ($0 ~ "/$") next
+      R[n] = why($0)
+      stay[n] = !(take && R[n] == "new")
+      if (stay[n]) above($0, asked); else above($0, fresh)
+    }
+    END {
+      # A folder goes by what is in it: it waits while anything inside waits,
+      # and is new when all it holds is. Only an empty one is judged by name.
+      for (i = 1; i <= n; i++) if (P[i] ~ "/$") {
+        R[i] = why(P[i])
+        if (P[i] in asked) stay[i] = 1
+        else if (P[i] in fresh) { R[i] = "new"; stay[i] = 0 }
+        else stay[i] = !(take && R[i] == "new")
+        if (stay[i]) kept[P[i]] = 1
+      }
+      for (i = 1; i <= n; i++) {
+        if (!stay[i]) {
+          # A folder that is held back takes everything inside it along, so a
+          # new file in one waits with it.
+          p = P[i]; sub("/$", "", p)
+          while (match(p, "/[^/]*$")) {
+            p = substr(p, 1, RSTART - 1)
+            if ((p "/") in kept) { stay[i] = 1; break }
+          }
+        }
+        if (stay[i]) { print P[i]; print label TAB P[i] TAB R[i] >> ENVIRON["WHY"] }
+        else print P[i] >> ENVIRON["NEW"]
+      }
+    }
+  ' "$2"
+  if [ -s "$2.new" ] && [ "$3" = "copy" ]; then
+    awk -v l="$1" -v OFS="$TAB" '{ print l, $0 }' "$2.new" >> "$ADDED_FILE"
+  fi
+}
+
+# Say which files are new, by name, and what happens to them.
+announce_new() {   # $1 = label, $2 = file of paths, $3 = copy or leave
+  _an="$(wc -l < "$2" | tr -d ' ')"
+  case "$1" in
+    *" pull") _at="on Home Assistant"; _to="the server" ;;
+    *)        _at="on the server";     _to="Home Assistant" ;;
+  esac
+  _pn="${1% *}"
+  if [ "$3" = "leave" ]; then
+    log "[$_pn] $_an new file(s) $_at - left there, this run does not copy to $_to"
+    return 0
+  fi
+  if [ "$MODE" = "sync" ]; then _do="copying to $_to"; else _do="would be copied to $_to"; fi
+  log "[$_pn] $_an new file(s) $_at - $_do:"
+  head -n 20 "$2" | sed 's/^/      /'
+  [ "$_an" -gt 20 ] && log "      ... and $(( _an - 20 )) more"
+  return 0
+}
+
+# The new files of one label went through, with the transfer that moves them.
+note_copied() {   # $1 = label, $2 = 1 when they were kept out of the transfer
+  [ "$2" -eq 0 ] || return 0
+  L="$1" awk -F "$TAB" '$1 == ENVIRON["L"] { print "= " $2 }' "$ADDED_FILE" >> "$SIDES_FILE"
+}
+
+# Copy the new files by name. Only for a run that deletes as it goes: there
+# they are held back from the sync itself, because a sync that mirrors one
+# side would delete the very files it had not copied yet.
+copy_new_by_name() {   # $1 = pair name, $2 = remote, $3 = local path
+  _cn="/tmp/media-sync.newlist.$$"
+  for _way in pull push; do
+    if [ "$_way" = "pull" ]; then _from="$2"; _onto="$3"; _held="$1 push"
+    else _from="$3"; _onto="$2"; _held="$1 pull"; fi
+    L="$_held" awk -F "$TAB" '$1 == ENVIRON["L"] && $2 !~ "/$" { print $2 }' "$ADDED_FILE" > "$_cn"
+    [ -s "$_cn" ] || continue
+    if transport_copy_files "$_from" "$_onto" "$_cn" > "$_cn.out"; then
+      awk -v l="$1 $_way" -v OFS="$TAB" '{ print l, "new", $0 }' "$_cn" >> "$CHANGES_FILE"
+      log "[$1 $_way] $(wc -l < "$_cn" | tr -d ' ') new"
+    else
+      RUN_HAD_ERRORS=1
+      log "[$1 $_way] could not copy the new files - they stay where they are and are tried again:"
+      tail -n 3 "$_cn.out" | sed 's/^/      /'
+      cat "$_cn" >> "$RETRY_FILE"
+    fi
+  done
+  rm -f "$_cn" "$_cn.out"
+}
+
+# Whether the review holds files known to be new that this run would copy. A
+# pair where nothing else has changed is still looked at for those, or they
+# would wait until something did.
+new_files_waiting() {   # $1 = pair name
+  [ "$(new_file_action)" = "copy" ] && [ -s "$PENDING_INFO" ] || return 1
+  N="$1" awk -F "$TAB" '
+    ($1 == ENVIRON["N"] " pull" || $1 == ENVIRON["N"] " push") && $8 == "new" { f = 1; exit }
+    END { exit !f }
+  ' "$PENDING_INFO"
+}
+
+write_known() {   # new list on stdin, sorted or not
+  mkdir -p "$STATE_DIR"
+  { printf '%s\n' "$KNOWN_ID"; sort -u; } > "$KNOWN_FILE.new" || return 1
+  # Most runs change nothing here, and the file can be a few megabytes.
+  if cmp -s "$KNOWN_FILE.new" "$KNOWN_FILE" 2>/dev/null; then
+    rm -f "$KNOWN_FILE.new"
+  else
+    mv "$KNOWN_FILE.new" "$KNOWN_FILE"
+  fi
+}
+
+# Start the list of a pair that is being skipped: nothing has changed since
+# both sides were last in step, so everything here is there as well, except
+# what the review is holding. This is what spares an existing pair a full
+# comparison just to get its list.
+start_known() {   # $1 = pair name
+  [ "$MODE" = "sync" ] && [ "$KNOWN_OK" -eq 0 ] && [ "$SNAP_OK" -eq 1 ] || return 0
+  # An empty folder is more likely one that is not mounted.
+  [ -s "$SNAP_FILE" ] || return 0
+  L="$1 pull" PREV="$PREV_PENDING" awk '
+    BEGIN {
+      TAB = sprintf("%c", 9)
+      while ((getline l < ENVIRON["PREV"]) > 0) {
+        split(l, f, TAB); if (f[1] == ENVIRON["L"]) held[f[3]] = 1
+      }
+    }
+    !($0 in held)
+  ' "$SNAP_FILE" | write_known
+  said_known "$1"
+}
+
+said_known() {   # $1 = pair name
+  log "[$1] noted $(( $(wc -l < "$KNOWN_FILE") - 1 )) file(s) as being on both sides - from now on new files are told from deleted ones"
+}
+
+# Bring the list up to date once a pair has gone through: what the comparison
+# found on both sides and what was copied goes in, what is gone from both
+# comes out. Whatever was not compared stays as it was.
+update_known() {   # $1 = pair name, $2 = 1 when every transfer went through
+  [ "$MODE" = "sync" ] || return 0
+  _uk="/tmp/media-sync.known.$$"
+  _done="$SCAN_COMPLETE"
+
+  if [ "$PROTOCOL" != "webdav" ]; then
+    # rsync says what is missing, not what matches: everything here that is
+    # not only here is on both sides. That takes a clean run to conclude.
+    [ "$SNAP_OK" -eq 1 ] && [ "$2" -eq 1 ] && [ ! -s "$BAD_DIRS_FILE" ] || return 0
+    # A pull that did not look for one-sided files leaves some unmentioned.
+    [ "$CHECK_DELETES" -eq 1 ] || [ "$DO_PUSH" -eq 1 ] || return 0
+    _done=1
+    SIDES="$SIDES_FILE" awk '
+      BEGIN {
+        while ((getline l < ENVIRON["SIDES"]) > 0)
+          if (substr(l, 1, 2) == "- ") only[substr(l, 3)] = 1
+      }
+      !($0 in only) { print "= " $0 }
+    ' "$SNAP_FILE" > "$_uk.same"
+    cat "$_uk.same" >> "$SIDES_FILE"
+    rm -f "$_uk.same"
+  fi
+
+  # A pair compared without looking for one-sided files cannot start a list.
+  [ "$KNOWN_OK" -eq 1 ] || { [ "$SNAP_OK" -eq 1 ] && [ "$_done" -eq 1 ]; } || return 0
+
+  if [ "$KNOWN_OK" -eq 1 ]; then sed 1d "$KNOWN_FILE"; else cat "$SNAP_FILE"; fi > "$_uk"
+
+  N="$1" OLD="$KNOWN_OK" DONE="$_done" SIDES="$SIDES_FILE" CHANGES="$CHANGES_FILE" \
+  AREA="$AREA_FILE" ALL="$AREA_ALL" TOP="$AREA_TOP" BAD="$BAD_DIRS_FILE" awk '
+    function up(p) { return match(p, "/[^/]*$") ? substr(p, 1, RSTART - 1) : "" }
+    function under(p, set) {
+      for (; p != ""; p = up(p)) if (p in set) return 1
+      return 0
+    }
+    function compared(p) {
+      if (all) return 1
+      if (index(p, "/") == 0) return top || (p in whole)
+      return (up(p) in files) || under(p, whole)
+    }
+    BEGIN {
+      TAB = sprintf("%c", 9)
+      old = ENVIRON["OLD"] == "1"; done = ENVIRON["DONE"] == "1"
+      all = ENVIRON["ALL"] == "1"; top = ENVIRON["TOP"] == "1"
+      while ((getline l < ENVIRON["SIDES"]) > 0) {
+        c = substr(l, 1, 1); p = substr(l, 3)
+        if (p == "" || p ~ "/$") continue
+        if (c == "=" || c == "*") both[p] = 1
+        else if (c == "+" || c == "-") one[p] = 1
+        else if (c == "!") unsure[p] = 1
+      }
+      while ((getline l < ENVIRON["CHANGES"]) > 0) {
+        split(l, f, TAB)
+        if (f[1] != ENVIRON["N"] " pull" && f[1] != ENVIRON["N"] " push") continue
+        if (f[2] == "new") both[f[3]] = 1
+        else if (f[2] == "deleted") removed[f[3]] = 1
+      }
+      while ((getline l < ENVIRON["AREA"]) > 0) {
+        split(l, f, TAB)
+        if (f[1] == "F") files[f[2]] = 1; else whole[f[2]] = 1
+      }
+      while ((getline l < ENVIRON["BAD"]) > 0) if (l != "") bad[l] = 1
+    }
+    $0 in removed { next }
+    $0 in both    { next }
+    $0 in unsure  { if (old) print; next }
+    # On one side only: known before, it is a deletion that is being asked
+    # about and has to stay known. From the first look at the local folder it
+    # is only here, and that is not both.
+    $0 in one     { if (old) print; next }
+    under($0, bad) { if (old) print; next }
+    compared($0)  { if (old && !done) print; next }
+    { print }
+    END { for (p in both) if (!(p in removed)) print p }
+  ' "$_uk" > "$_uk.out" && write_known < "$_uk.out"
+  rm -f "$_uk" "$_uk.out"
+  [ "$KNOWN_OK" -eq 1 ] || said_known "$1"
 }
 
 # ---- skipping a pair that cannot have changed ------------------------------
@@ -1868,6 +2287,9 @@ pair_unchanged() {   # $1 = label, $2 = remote path, $3 = local path
   # Something that did not go through last time is tried again, however quiet
   # both sides have been since.
   [ -s "$(pair_retry "$1")" ] && return 1
+
+  # So are new files that waited in the review and are now to be copied.
+  new_files_waiting "$1" && return 1
 
   [ -n "$PAIR_ETAG" ] || return 1
   [ "$PAIR_ETAG" = "$(cat "$_stamp" 2>/dev/null)" ] || return 1
@@ -2559,6 +2981,8 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
   # way to a deeper one is in only for the files directly inside it, so it
   # is left out here - as it is from the count above.
   if [ "$_nr" -eq 0 ]; then
+    cp "$_ent.cover" "$AREA_FILE"
+    AREA_ALL=0
     if [ -s "$_ent.cover" ]; then
       sort -t "$TAB" -k2 "$_ent.cover" | awk -F "$TAB" '
         { n++; K[n] = $1; P[n] = $2 }
@@ -2781,7 +3205,7 @@ resolve_decisions() {
 # through Nextcloud - when that was, from the trash bin. It is a file of its
 # own because integrations before 1.10.0 read pending.tsv by position.
 #
-#   label  path  size  modified  since_from  since_to  deleted
+#   label  path  size  modified  since_from  since_to  deleted  reason
 #
 # size is in bytes, "dir" for a folder, "?" while it has not been looked up,
 # and empty when the item could not be found. Times are seconds since 1970,
@@ -2789,6 +3213,8 @@ resolve_decisions() {
 # since_from and since_to bound when the item became one-sided: the pair was
 # last known to be in step at since_from, and the item was first found at
 # since_to. Items already waiting when this was introduced have neither.
+# reason is "gone" when the item was on both sides before, "new" when it was
+# not, and empty when that is not known, see split_new.
 #
 # The server is asked about an item once, when it first turns up, so a list
 # nobody has answered yet does not cost a request on every run. Items on the
@@ -2931,26 +3357,30 @@ build_pending_info() {   # $1 = 1 to look things up, 0 to carry over what is kno
   # What is already known, and what is new. An item that was waiting before
   # this run but has no details yet was waiting before they were recorded,
   # so when it became one-sided is not known.
-  OLD="$PENDING_INFO" PREV="$PREV_PENDING" SYNCED="$SYNCED_BEFORE_FILE" \
+  OLD="$PENDING_INFO" PREV="$PREV_PENDING" SYNCED="$SYNCED_BEFORE_FILE" WHY="$REASON_FILE" \
   NOW="$RUN_EPOCH" DAV="$_dav" awk -F "$TAB" '
     BEGIN {
       OFS = FS
       while ((getline l < ENVIRON["OLD"]) > 0) { split(l, f, FS); old[f[1] FS f[2]] = l }
       while ((getline l < ENVIRON["PREV"]) > 0) { split(l, f, FS); prev[f[1] FS f[3]] = 1 }
       while ((getline l < ENVIRON["SYNCED"]) > 0) { split(l, f, FS); synced[f[1]] = f[2] }
+      while ((getline l < ENVIRON["WHY"]) > 0) { split(l, f, FS); reason[f[1] FS f[2]] = f[3] }
     }
     {
       k = $1 FS $3
       if (seen[k]++) next
       if (k in old) {
         split(old[k], f, FS)
-        print $1, $2, $3, f[3], f[4], f[5], f[6], f[7]
+        # What this run found out, or else what was known before - a run that
+        # skipped the pair, or could not tell, has nothing to add.
+        r = ((k in reason) && reason[k] != "") ? reason[k] : f[8]
+        print $1, $2, $3, f[3], f[4], f[5], f[6], f[7], r
         next
       }
       pair = $1; sub(/ (pull|push)$/, "", pair)
       if (k in prev) { from = ""; to = "" } else { from = synced[pair]; to = ENVIRON["NOW"] }
       del = ($2 == "local" && ENVIRON["DAV"] == "1") ? "?" : ""
-      print $1, $2, $3, "?", "", from, to, del
+      print $1, $2, $3, "?", "", from, to, del, reason[k]
     }
   ' "$PENDING_FILE" > "$_iw"
 
@@ -3046,7 +3476,7 @@ build_pending_info() {   # $1 = 1 to look things up, 0 to carry over what is kno
         if (t != "" && from != "" && t + 0 < from + 0) t = ""
         del = t
       }
-      print label, path, s, m, from, to, del
+      print label, path, s, m, from, to, del, $9
     }
   ' "$_iw" > "$INFO_FILE"
   rm -f "$_iw" "$_res" "$_req" "$_pre" "$_bin"
@@ -3114,6 +3544,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   : > "$HOLD_FILE"
   : > "$RETRY_FILE"
   snapshot_pair "$rpath" "$lpath"
+  open_known "$name" "$remote" "$lpath"
 
   # Deletions are resolved per direction *before* the merge: once both sides
   # have been merged, nothing looks deleted any more.
@@ -3125,6 +3556,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     carry_pending "$name pull"
     carry_pending "$name push"
     mark_pair_synced "$name"
+    start_known "$name"
     continue
   fi
 
@@ -3150,6 +3582,13 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     fi
   fi
 
+  # An include list limits the comparison to its folders, however it was
+  # narrowed otherwise.
+  if [ -n "$(clean_list "$INCLUDE_DIRS")" ]; then
+    AREA_ALL=0; AREA_TOP=0
+    clean_list "$INCLUDE_DIRS" | sed "s#^/*#T$TAB#; s#/*\$##" > "$AREA_FILE"
+  fi
+
   # A direction this run does not sync cannot answer for the items waiting on
   # it. They are kept in the review and held back from the direction that
   # does run - otherwise a pull would copy back the very files whose deletion
@@ -3162,8 +3601,17 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   # Every scan runs before any transfer, so that what one direction is about
   # to ask about is not quietly put back by the other. See scan_one_way.
   _pull_del=""; _push_del=""
+  compare_pair "$name" "$remote" "$lpath"
   if [ "$DO_PULL" -eq 1 ]; then scan_one_way "$name pull" "$remote" "$lpath"; _pull_del="$DEL_OPT"; fi
   if [ "$DO_PUSH" -eq 1 ]; then scan_one_way "$name push" "$lpath"  "$remote"; _push_del="$DEL_OPT"; fi
+
+  # A sync that deletes makes one side match the other, new files included.
+  # Those are kept out of it and copied by name afterwards.
+  _by_name=0
+  if [ -n "$_pull_del$_push_del" ] && [ -s "$ADDED_FILE" ]; then
+    cut -f2- "$ADDED_FILE" >> "$HOLD_FILE"
+    _by_name=1
+  fi
   apply_holds
 
   # A pair whose comparison got no answer is not synced at all: without the
@@ -3174,8 +3622,18 @@ while IFS='|' read -r name rsub lloc pair_excl; do
     continue
   fi
 
-  if [ "$DO_PULL" -eq 1 ]; then transfer_one_way "$name pull" "$remote" "$lpath" "$_pull_del"; fi
-  if [ "$DO_PUSH" -eq 1 ]; then transfer_one_way "$name push" "$lpath"  "$remote" "$_push_del"; fi
+  _went=1
+  if [ "$DO_PULL" -eq 1 ]; then
+    transfer_one_way "$name pull" "$remote" "$lpath" "$_pull_del"
+    if [ "$TRANSFER_OK" -eq 1 ]; then note_copied "$name push" "$_by_name"; else _went=0; fi
+  fi
+  if [ "$DO_PUSH" -eq 1 ]; then
+    transfer_one_way "$name push" "$lpath"  "$remote" "$_push_del"
+    if [ "$TRANSFER_OK" -eq 1 ]; then note_copied "$name pull" "$_by_name"; else _went=0; fi
+  fi
+  if [ "$_by_name" -eq 1 ] && [ "$MODE" = "sync" ] && [ "$PAIR_FAILED" -eq 0 ]; then
+    copy_new_by_name "$name" "$remote" "$lpath"
+  fi
 
   # Only a pair that went through is recorded as settled. Recording one that
   # failed made later runs skip it as unchanged, so the change that had not
@@ -3187,6 +3645,7 @@ while IFS='|' read -r name rsub lloc pair_excl; do
   fi
   record_pair_state "$name"
   mark_pair_synced "$name"
+  update_known "$name" "$_went"
 done <<EOF
 $SYNC_PAIRS
 EOF

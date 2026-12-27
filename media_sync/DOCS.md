@@ -448,9 +448,8 @@ bandwidth, and the things that help are the ones that reduce or overlap them:
   Raise it if the folders really are Nextcloud own storage. **Lower it, a
   long way, if they are external storage** - see above. Each request there
   makes Nextcloud open a connection to whatever is behind it, and those are
-  usually limited: a Hetzner Storage Box allows ten at once, and other
-  providers are similar. Ask for more than the limit and requests start
-  failing for want of a connection, which surfaces as a folder that lists and
+  usually limited, often to around ten at once. Ask for more than the limit
+  and requests start failing for want of a connection, which surfaces as a folder that lists and
   then cannot be opened. Try 2 or 3 and see whether the failures stop.
 - **Use HTTP/1.1 for WebDAV**, under Advanced and on by default, decides how
   those round trips are carried.
@@ -505,7 +504,7 @@ Used only when `source.protocol` is `SSH`.
 | --- | --- |
 | `ssh.host` | Hostname or IP of the server. |
 | `ssh.user` | The account to log in as. |
-| `ssh.port` | SSH port. Usually `22`; a Hetzner Storage Box uses `23`. |
+| `ssh.port` | SSH port. Usually `22`; some storage providers use another, such as `23`. |
 
 ### WebDAV connection
 
@@ -522,7 +521,8 @@ Used only when `source.protocol` is `WebDAV`.
 | Setting | What it does |
 | --- | --- |
 | `direction` | `both` compares the two sides and keeps whichever file is newer. `pull` only brings files down, `push` only sends them up. |
-| `delete_protection` | **On by default.** Nothing is deleted while it is on; items on one side only are listed for you to confirm. Turn it off and every run deletes as it goes. |
+| `new_files` | What happens to a file that is new on one side. `copy` puts it on the other side without asking, `ask` has it wait for a decision like a deletion does. Not set, an install that started with 2.9.0 or later copies, and an older one keeps asking. See [New files and deleted ones](#new-files-and-deleted-ones). |
+| `delete_protection` | **On by default.** Nothing is deleted while it is on; what was deleted on one side is listed for you to confirm. Turn it off and every run deletes as it goes. |
 | `force_removal` | **Off by default.** A confirmed folder that still holds ignored files cannot be removed by the sync and keeps coming back. Turn this on to remove those folders for good. |
 | `dry_run` | Report what would happen without changing anything. Applies to every run while it is on, including ones started from Home Assistant. |
 | `include_dirs` | If you fill this in, only these top-level folders are synced. Leave empty for everything. |
@@ -612,10 +612,11 @@ Both halves write to the same file, `/config/media_sync/media-sync.log`:
 2026-08-21 13:36:51 [Documents pull] not confirmed - 3 item(s) left alone
 2026-08-21 13:40:14 Done
 2026-08-21 13:40:14 5 item(s) exist on one side only and were left alone:
-      3 in [Documents pull]
-      2 in [Media push]
+      Documents pull - Notes: 2 files, on Home Assistant only
+      Documents pull - top level: 1 file, on Home Assistant only
+      Media push - Photos/2022: 2 files, on the server only
 2026-08-21 13:40:14 Full list: /config/media_sync/deletions.txt
-2026-08-21 13:40:14 Confirm or dismiss them from the repair notification in Home Assistant.
+2026-08-21 13:40:14 Decide on them under Settings > Repairs in Home Assistant.
 2026-08-21 13:40:15  run     finished
 ```
 
@@ -679,11 +680,60 @@ The fix is on the destination, not in the app: mount the share with options that
 preserve timestamps, or use a filesystem and account that can. Until then the
 sync stays correct - it is only wasteful.
 
+## New files and deleted ones
+
+A file on one side only was either added there or deleted on the other side.
+Nothing about the file says which - uploads usually keep the date a file was
+made, so an old date proves nothing. So the app remembers, for each folder
+pair, the names of the files it has seen on both sides:
+
+| The file is on one side only and… | so it was | and the app |
+| --- | --- | --- |
+| is not among them | added | copies it to the other side |
+| is among them | deleted on the other side | asks you |
+| there is no such list yet | cannot be told | asks you |
+
+If the list is ever wrong, the worst that happens is a question too many, or a
+deleted file coming back. The app never deletes anything because of it.
+
+**Turning it on.** `new_files` under Syncing: `copy` does the above, `ask` has
+new files wait for a decision as well, which was the only way before 2.9.0. An
+install from before then keeps asking until you set it to `copy`. The log names
+the files that are copied:
+
+```
+[Media] 2 new file(s) on the server - copying to Home Assistant:
+      Phone Uploads/2026/12/IMG_2041.jpg
+      Phone Uploads/2026/12/IMG_2042.jpg
+```
+
+**The list.** It is kept in `/config/media_sync/.known-<pair>` and made by
+itself, from the files on Home Assistant, the first time a pair is in step - an
+existing setup needs no full comparison for it. It is kept in either setting,
+so the review can say whether a file is new or gone. Files that were already
+waiting when the list was made need one last answer from you. Point the pair at
+another folder, and it starts a new list.
+
+**Worth knowing:**
+
+- A **renamed or moved** file is a new one under its new name, which is copied,
+  and a deleted one under the old name, which is asked about.
+- Copying **both** ways takes a run in both directions. A pull brings down what
+  is new on the server and leaves what is new on Home Assistant where it is,
+  without asking; a push does the reverse. The next run in both directions
+  copies the rest.
+- New files on the server **come to Home Assistant without asking**, so it
+  needs the room for them. Exclude what should not come.
+- With **deletion protection off**, new files are still copied rather than
+  deleted - except in a run in one direction, which makes its target match the
+  source, new files included.
+- Over SSH, a new file inside a folder that was deleted on the other side waits
+  together with that folder.
+
 ## Reviewing what was left alone
 
-When a file sits on one side but not the other, the app cannot tell whether it
-was deleted there or added here, so it leaves it alone and records it. Home
-Assistant then asks you what to do.
+What was deleted on one side, and what the app cannot tell, it leaves alone
+and records. Home Assistant then asks you what to do.
 
 There are two answers, not one:
 
@@ -744,7 +794,8 @@ integration (from 1.10.0) shows it next to the name, newest first:
 | --- | --- |
 | **Size, modified** | The side that has the file. Copies and uploads usually keep the original time, so an old date does not prove the file has been there long. |
 | **Deleted on the server** | The Nextcloud trash bin, for files that are now only on Home Assistant. Only deletions made through Nextcloud are there - not changes made directly to storage behind it, and nothing over SSH. A trash entry from before the pair was last in step is about an earlier file of the same name and is ignored. |
-| **On one side only since** | Between the last time the pair was in step and the run that found the difference. It fits added and deleted files alike, on both sides and over either connection. |
+| **Gone from … since**, **new on … since** | Between the last time the pair was in step and the run that found the difference, on both sides and over either connection. Gone means the file was on both sides before, new that it was not (from 2.9.0, with the integration from 1.13.0). |
+| **On one side only since** | The same, for a file where the app cannot tell which it is. |
 
 Creation times are not shown: most storage does not keep them reliably.
 
@@ -772,7 +823,7 @@ held, exactly as they were. When something has changed, the comparison takes
 in the waiting items along with whatever moved, so the review stays current
 without the whole pair being compared. Until 2.5.0 any open item meant a full
 comparison on every run until the review was empty - and in both directions
-every new file waits there first, so for a library growing on both sides that
+every new file waited there first, so for a library growing on both sides that
 was very nearly always.
 
 The same goes for a run in one direction only. A pull cannot answer for an
@@ -806,7 +857,8 @@ With **Skip folders that have not changed** on, a check that finds nothing to
 do costs one question to the server rather than a walk of the whole share, so a
 short interval is affordable in a way it was not before. Set it under the
 integration's **Configure** screen - *Run a check every 5 minutes* - and leave
-the direction on pull if you mainly consume what the server holds.
+the direction on pull if you mainly consume what the server holds. Files that
+are new on Home Assistant then wait for the next run in both directions.
 
 Watch the **Last run duration** sensor for the first few. If a check regularly
 takes longer than the gap between checks, the interval is too short for the
@@ -870,7 +922,7 @@ Counts are exact, examples are capped. The integration reads it with the
 
 The full list of what is waiting for a decision is in
 `/config/media_sync/pending.tsv`, and what is known about each item - size,
-times, and when it was deleted on the server - in
+times, when it was deleted on the server, and whether it is new or gone - in
 `/config/media_sync/pending-info.tsv`. Both disappear when the review is empty.
 
 From 2.6.1 the state file also says where each folder pair lives - the folder

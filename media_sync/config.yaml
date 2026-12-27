@@ -1,5 +1,5 @@
 name: Media Sync
-version: "2.8.1"
+version: "2.9.0"
 slug: media_sync
 url: https://github.com/mkerstner/media-sync/tree/main/media_sync
 description: Two-way sync between your media library and a remote server, over SSH or WebDAV such as Nextcloud - from the UI, an automation or a terminal
@@ -92,6 +92,8 @@ schema:
     password: password?
   sync:
     direction: list(both|pull|push)
+    # Optional, and without a default above, on purpose: see run.sh.
+    new_files: list(copy|ask)?
     dry_run: bool
     delete_protection: bool
     force_removal: bool

@@ -59,12 +59,13 @@ Three ways, all doing the same thing:
 However you start it, the outcome is recorded in the same place, so a run you
 kick off by hand still shows up in Home Assistant.
 
-## About deletions
+## New files and deletions
 
-When a file is on one side but not the other, there is no way to tell whether
-it was deleted there or added here. So nothing is deleted automatically. The
-items are listed, left alone, and Home Assistant raises a repair notification
-asking you to decide.
+The app remembers which files it has seen on both sides. A file on one side
+only is new if it is not among them, and is copied to the other side. If it
+is, it was deleted there - and nothing is deleted automatically: the items are
+listed, left alone, and Home Assistant raises a repair notification asking you
+to decide. New files can be asked about as well, if you prefer.
 
 ---
 

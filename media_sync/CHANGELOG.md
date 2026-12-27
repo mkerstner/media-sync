@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.9.0
+
+New files can go to the other side by themselves. Only deletions still ask.
+
+- **New files are told from deleted ones.** Each folder pair now remembers the
+  names of the files it has seen on both sides. A file on one side only that
+  is not among them was added, one that is was deleted on the other side. The
+  list is made by itself from the files on Home Assistant, without a full
+  comparison. If it is ever wrong, a question too many is asked or a deleted
+  file comes back; nothing is deleted because of it.
+- **New setting "New files"**, under Syncing: `copy` puts new files on the
+  other side without asking and names them in the log, `ask` has them wait for
+  a decision. **An existing install keeps asking** until you set it to `copy`;
+  only installs that start with this version copy from the beginning. Files
+  already waiting need one last decision. New files on the server then come to
+  Home Assistant without asking, so it needs the room for them.
+- **One comparison instead of two** over WebDAV. Looking for what is only here
+  and what is only there used to list both sides once for each; one pass now
+  answers both, so a run with changes lists the server three times rather than
+  four.
+- **The review says why a file waits** - gone from the other side, or new -
+  with the integration from 1.13.0.
+- With deletion protection off, a new file on Home Assistant is copied to the
+  server instead of being deleted, when New files is set to `copy`.
+- Big files that rclone copies in several streams are counted in the summary;
+  they were left out of it.
+
 ## 2.8.1
 
 - **The change check skips what the sync excludes.** It followed changes into
@@ -277,7 +304,7 @@ a different reason than in 2.3.0.
 Fixes a line 2.3.2 introduced:
 
 ```
-[Documents pull] could not compare Work/Hetzner/Hetzner-Server-Doc.md: sizes differ
+[Documents pull] could not compare Work/Server/Server-Notes.md: sizes differ
 ```
 
 Comparing is exactly what had happened. The file is on both sides at different
@@ -502,7 +529,7 @@ never did - the review was simply unable to act.
 - Corrected the advice on **Parallel WebDAV requests**. Raising it is right
   when the folders are Nextcloud own storage and wrong when they are external
   storage: each request there opens a connection to whatever is behind it,
-  and those are limited - a Hetzner Storage Box allows ten. Asking for more
+  and those are limited, often to around ten. Asking for more
   than the limit makes requests fail for want of a connection, which looks
   like a folder that lists and then cannot be opened.
 - 1.8.0 raised the default to 16 and recommended going higher, which is above
@@ -619,7 +646,7 @@ never did - the review was simply unable to act.
 
 - Fixed **Skip within this pair** and the global exclude list being ignored
   over WebDAV. The settings are written the way rsync reads them, where
-  excluding `Anna` excludes the folder and everything in it. rclone reads a
+  excluding `Drafts` excludes the folder and everything in it. rclone reads a
   bare name as a file pattern, so those lines matched nothing and the folders
   synced anyway. Each pattern is now written in both forms.
 - An include list over WebDAV blocked less than it should have, for the same

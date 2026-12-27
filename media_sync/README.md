@@ -14,8 +14,8 @@ password to store and the private key never leaves your machine.
 of your Nextcloud and an app password, and it works out the rest.
 
 Choose under **How to connect**. Both do the same job: both directions, newest
-wins, include and exclude rules, test runs, and the folder-by-folder review
-before anything is deleted.
+wins, new files copied by themselves, include and exclude rules, test runs, and
+the folder-by-folder review before anything is deleted.
 
 ### Before choosing WebDAV
 

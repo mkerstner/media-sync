@@ -19,6 +19,21 @@ LOG_MAX_BYTES=1048576
 
 mkdir -p "${STATE_DIR}" "${KEY_DIR}" "${SCRIPT_DIR}"
 
+# What to do with new files when the setting has not been touched: copy them
+# on an install that starts with 2.9.0, keep asking on one from before. This
+# cannot be a default in config.yaml - Home Assistant hands a new default to
+# existing installs as well, and theirs would start copying unannounced. An
+# earlier run is what tells the two apart, so it is settled once, before this
+# run leaves anything behind.
+NEW_FILES_DEFAULT="${STATE_DIR}/.new-files-default"
+if [ ! -s "${NEW_FILES_DEFAULT}" ]; then
+  if [ -e "${STATE_DIR}/state.json" ] || [ -e "${STATE_DIR}/media-sync.log" ]; then
+    echo ask > "${NEW_FILES_DEFAULT}"
+  else
+    echo copy > "${NEW_FILES_DEFAULT}"
+  fi
+fi
+
 bashio::log.level "$(bashio::config 'advanced.log_level')"
 
 log_line() {
@@ -106,6 +121,14 @@ if [ "${PROTOCOL}" = "ssh" ]; then
   fi
   chmod 600 "${KEY_FILE}"
 fi
+
+case "$(bashio::config 'sync.new_files')" in
+  copy) NEW_FILES=copy ;;
+  ask)  NEW_FILES=ask ;;
+  *)    NEW_FILES="$(cat "${NEW_FILES_DEFAULT}")"
+        [ "${NEW_FILES}" = "copy" ] || bashio::log.info "New files wait for a decision, as before. To have them copied by themselves, set New files to copy under Syncing." ;;
+esac
+export NEW_FILES
 
 export VERBOSITY="$(bashio::config 'advanced.sync_log_verbosity')"
 export WEBDAV_PARALLEL="$(bashio::config 'advanced.webdav_parallel')"
