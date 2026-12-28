@@ -27,6 +27,25 @@ own. Point the app at that storage instead, which for SFTP is the SSH option.
 
 WebDAV is the right choice when the files really are Nextcloud's own.
 
+If the sync is refused with `403 Forbidden` while Nextcloud's own apps keep
+working, a web application firewall may be in the way - see **Advanced setup**
+at the end.
+
+## Running it
+
+Start a sync from a dashboard button, from an automation, or by running the
+script yourself in a terminal — the result shows up in Home Assistant either
+way.
+
+Pairs with the [Media Sync integration](https://github.com/mkerstner/media-sync-integration),
+which adds buttons, status and the deletion confirmation to Home Assistant.
+
+Everything travels encrypted whichever you pick: SSH, or HTTPS for WebDAV.
+
+Setup and settings are on the **Documentation** tab.
+
+## Advanced setup
+
 ### Behind a web application firewall
 
 If Nextcloud sits behind ModSecurity with the OWASP Core Rule Set, the sync
@@ -68,16 +87,3 @@ SecRule REQUEST_METHOD "@streq PROPFIND" \
   is checked as before, and requests that do send a `Content-Type` never match.
 
 The documentation shows how to confirm that the firewall is the cause.
-
-## Running it
-
-Start a sync from a dashboard button, from an automation, or by running the
-script yourself in a terminal — the result shows up in Home Assistant either
-way.
-
-Pairs with the [Media Sync integration](https://github.com/mkerstner/media-sync-integration),
-which adds buttons, status and the deletion confirmation to Home Assistant.
-
-Everything travels encrypted whichever you pick: SSH, or HTTPS for WebDAV.
-
-Setup and settings are on the **Documentation** tab.

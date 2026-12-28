@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.9.1
+
+Only the README changes, the sync itself is the same as in 2.9.0.
+
+- **The firewall rule moved to the end of the README**, under a new section
+  "Advanced setup". It sat in the middle of the two ways to connect, where
+  everyone had to scroll past it. The part on WebDAV now points to it.
+
 ## 2.9.0
 
 New files can go to the other side by themselves. Only deletions still ask.
