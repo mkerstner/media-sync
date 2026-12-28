@@ -114,6 +114,8 @@ configuration:
         description: >-
           Patterns for things to always skip, such as system files and half
           finished downloads. Anything skipped here is also safe from deletion.
+          Lock files of documents open in LibreOffice or Microsoft Office are
+          always skipped and need no pattern.
   folders:
     name: Folders to keep in sync
     description: >-

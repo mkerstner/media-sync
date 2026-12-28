@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.9.2
+
+- **Lock files of open documents are no longer synced**: `.~lock.<name>#` from
+  LibreOffice and `~$<name>` from Microsoft Office. With new files copied by
+  themselves, such a file went to the other side while a document was open, and
+  the review asked about it once the document was closed. This holds on
+  existing installs too, without adding a pattern. Lock files waiting in the
+  review are taken off it by the next sync; those already copied stay where
+  they are until you delete them.
+- **Runs with changes finish sooner.** Keeping the list of known files up to
+  date, new in 2.9.0, was slow for a folder pair with many files, most of all
+  on a small machine. In a test with 19,000 files it now takes about a tenth
+  of the time.
+
 ## 2.9.1
 
 Only the README changes, the sync itself is the same as in 2.9.0.

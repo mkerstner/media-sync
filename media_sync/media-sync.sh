@@ -307,6 +307,19 @@ if   [ "$DO_PULL" -eq 1 ] && [ "$DO_PUSH" -eq 1 ]; then DIRECTION="both"
 elif [ "$DO_PULL" -eq 1 ];                         then DIRECTION="pull"
 else                                                    DIRECTION="push"; fi
 
+# Office programs keep a small file next to a document for as long as it is
+# open: .~lock.<name># from LibreOffice, ~$<name> from Microsoft Office. It
+# comes and goes with every edit, so syncing it would copy it as a new file
+# and then ask about it as a deleted one. These are left out whatever the list
+# of excludes says, since a list saved in Home Assistant is not changed by an
+# update. Not while answers from the review are carried out: one that was
+# already waiting there can still be dealt with.
+if [ "$MODE" != "resolve" ]; then
+  EXCLUDE_PATTERNS="$EXCLUDE_PATTERNS
+.~lock.*#
+~\$*"
+fi
+
 now_iso() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 TAB="$(printf '\t')"
@@ -708,7 +721,20 @@ trap cleanup EXIT INT TERM
 mkdir -p "$(dirname "$STATE_FILE")"
 : > "$PENDING_FILE"
 : > "$CHANGES_FILE"
-if [ -s "$PENDING_TSV" ]; then cp "$PENDING_TSV" "$PREV_PENDING"; else : > "$PREV_PENDING"; fi
+: > "$PREV_PENDING"
+if [ -s "$PENDING_TSV" ]; then
+  # Lock files of open documents are not synced any more, so there is nothing
+  # left to ask about those that were already waiting.
+  awk -F "$TAB" '
+    { name = $3; sub("^.*/", "", name) }
+    name ~ /^[.]~lock[.].*#$/ || name ~ /^~[$]./ { next }
+    { print }
+  ' "$PENDING_TSV" > "$PREV_PENDING"
+  _locks=$(( $(wc -l < "$PENDING_TSV") - $(wc -l < "$PREV_PENDING") ))
+  if [ "$MODE" = "sync" ] && [ "$_locks" -gt 0 ]; then
+    log "$_locks lock file(s) of open documents taken off the review - they are not synced any more, and stay where they are"
+  fi
+fi
 : > "$SYNCED_BEFORE_FILE"
 : > "$REASON_FILE"
 # Whether xargs can take names separated by NUL, which any name can be.
@@ -1897,8 +1923,7 @@ split_new() {   # $1 = label, $2 = file of paths, $3 = copy, leave or ask
           known[l] = 1
           # rsync names folders as well, so it has to be known which folders
           # held something that was on both sides.
-          if (dirs) while (match(l, "/[^/]*$")) {
-            l = substr(l, 1, RSTART - 1)
+          if (dirs) while ((l = up(l)) != "") {
             if ((l "/") in known) break
             known[l "/"] = 1
           }
@@ -1910,6 +1935,10 @@ split_new() {   # $1 = label, $2 = file of paths, $3 = copy, leave or ask
           split(l, f, TAB); if (f[1] == label) held[f[2]] = f[8]
         }
       }
+    }
+    function up(p,   a, n) {
+      n = split(p, a, "/")
+      return n > 1 ? substr(p, 1, length(p) - length(a[n]) - 1) : ""
     }
     function why(p) {
       if (!okay) return ""
@@ -2086,15 +2115,16 @@ update_known() {   # $1 = pair name, $2 = 1 when every transfer went through
 
   N="$1" OLD="$KNOWN_OK" DONE="$_done" SIDES="$SIDES_FILE" CHANGES="$CHANGES_FILE" \
   AREA="$AREA_FILE" ALL="$AREA_ALL" TOP="$AREA_TOP" BAD="$BAD_DIRS_FILE" awk '
-    function up(p) { return match(p, "/[^/]*$") ? substr(p, 1, RSTART - 1) : "" }
+    # By cutting the path up rather than matching a pattern against it: the
+    # pattern is compiled anew for every path, which made this ten times as
+    # slow with some ten thousand files.
+    function up(p,   a, n) {
+      n = split(p, a, "/")
+      return n > 1 ? substr(p, 1, length(p) - length(a[n]) - 1) : ""
+    }
     function under(p, set) {
       for (; p != ""; p = up(p)) if (p in set) return 1
       return 0
-    }
-    function compared(p) {
-      if (all) return 1
-      if (index(p, "/") == 0) return top || (p in whole)
-      return (up(p) in files) || under(p, whole)
     }
     BEGIN {
       TAB = sprintf("%c", 9)
@@ -2126,9 +2156,18 @@ update_known() {   # $1 = pair name, $2 = 1 when every transfer went through
     # about and has to stay known. From the first look at the local folder it
     # is only here, and that is not both.
     $0 in one     { if (old) print; next }
-    under($0, bad) { if (old) print; next }
-    compared($0)  { if (old && !done) print; next }
-    { print }
+    # The rest goes by its folder, which is judged once for all its files.
+    {
+      d = up($0)
+      if (!(d in judged)) {
+        judged[d] = 1
+        unread[d] = under(d, bad)
+        looked[d] = all || (d == "" ? top : (d in files) || under(d, whole))
+      }
+      if (unread[d] || ($0 in bad)) { if (old) print; next }
+      if (looked[d] || ($0 in whole)) { if (old && !done) print; next }
+      print
+    }
     END { for (p in both) if (!(p in removed)) print p }
   ' "$_uk" > "$_uk.out" && write_known < "$_uk.out"
   rm -f "$_uk" "$_uk.out"

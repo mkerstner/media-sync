@@ -586,6 +586,12 @@ the point of a dry run.
 uses. A leading `/` pins a pattern to the top of that folder, otherwise it
 matches at any depth. A trailing `/` matches folders only.
 
+Lock files of open documents are always left out, whatever the list says:
+`.~lock.<name>#` from LibreOffice and `~$<name>` from Microsoft Office. They
+exist only while a document is open, so they would be copied as new files and
+then asked about as deleted ones. One that an earlier version copied stays
+where it is; delete it by hand.
+
 Excluded things are protected from deletion on their own account: a
 confirmed deletion never goes hunting for them elsewhere in the tree.
 
@@ -729,6 +735,10 @@ another folder, and it starts a new list.
   source, new files included.
 - Over SSH, a new file inside a folder that was deleted on the other side waits
   together with that folder.
+- A document **saved while it is being uploaded** can fail with `corrupted on
+  transfer` over WebDAV. rclone then removes the server's copy and uploads the
+  file again, so the summary counts it as new. If the run is cut short right
+  then, the file shows up as gone from the server: choose **Copy**.
 
 ## Reviewing what was left alone
 
