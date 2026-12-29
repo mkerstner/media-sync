@@ -131,6 +131,7 @@ esac
 export NEW_FILES
 
 export VERBOSITY="$(bashio::config 'advanced.sync_log_verbosity')"
+export LOG_KEEP_DAYS="$(bashio::config 'advanced.log_keep_days')"
 export WEBDAV_PARALLEL="$(bashio::config 'advanced.webdav_parallel')"
 if bashio::config.true 'advanced.skip_unchanged'; then
   export SKIP_UNCHANGED=1

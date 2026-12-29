@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.10.0
+
+- **A plain list of the files each run processed**, at the end of its log: when,
+  whether it was uploaded, downloaded, deleted or failed, and the full path.
+  Files that answers from the review were carried out for are listed too.
+- **All of them are kept** in `/config/media_sync/history.tsv`, for as long as
+  the log (`log_keep_days`). The integration shows the latest 50 from 1.14.0.
+- **The log is shorter at the default level.** The blocks with `Transferred`,
+  `Checks` and `Elapsed time` are only there from `files` up. During a long
+  transfer over WebDAV there is a line on how far it is every five minutes.
+- **Fixed: a kept file that could not be copied left the review** as if it had
+  been. The file itself stayed where it was. It now stays in the review, and
+  the run is reported as failed.
+
 ## 2.9.3
 
 - **The firewall rule in the README and documentation was incomplete.** It let

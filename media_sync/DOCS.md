@@ -548,7 +548,7 @@ Used only when `source.protocol` is `WebDAV`.
 | --- | --- |
 | `log_level` | How much detail the app itself prints. `info` by default; set `debug` when something is not behaving. |
 | `sync_log_verbosity` | How much the sync itself prints. See below. |
-| `log_keep_days` | How many days of activity to keep in the shared log. `14` by default. |
+| `log_keep_days` | How many days of activity to keep in the shared log, and in the list of processed files. `14` by default. |
 
 ### Folders
 
@@ -579,8 +579,8 @@ Log tab and in the shared log file.
 | Value | What you see |
 | --- | --- |
 | `quiet` | Nothing but errors. |
-| `summary` | Totals at the end of each folder: how many files moved, how much data. The default. |
-| `files` | One line per file transferred, plus the totals. |
+| `summary` | How many files moved in each folder, and [which ones](#which-files-were-processed) at the end of the run. During a long transfer over WebDAV, a line on how far it is every five minutes. The default. |
+| `files` | One line per file as it is transferred, plus the totals of rclone or rsync: how much data, how long it took. |
 | `changes` | Every file, in plain words: whether it was added, updated, or only re-stamped. See [What the file lines mean](#what-the-file-lines-mean). |
 | `progress` | Every file, plus how far along the run is. |
 | `debug` | Everything, including why rsync decided to transfer each file. |
@@ -637,6 +637,9 @@ Both halves write to the same file, `/config/media_sync/media-sync.log`:
       Media push - Photos/2022: 2 files, on the server only
 2026-08-21 13:40:14 Full list: /config/media_sync/deletions.txt
 2026-08-21 13:40:14 Decide on them under Settings > Repairs in Home Assistant.
+2026-08-21 13:40:14 2 file(s) processed:
+      21 Aug 13:37   Downloaded   Documents/Work/report.xlsx
+      21 Aug 13:39   Uploaded     Media/Photos/2026/IMG_2041.jpg
 2026-08-21 13:40:15  run     finished
 ```
 
@@ -649,6 +652,40 @@ entry keeps its indented detail lines with it. As a backstop the file is also
 capped at 1 MB — past that, what is there is moved aside to `media-sync.log.1`
 and a fresh log is started. Both matter because `/config` is included in your
 backups.
+
+### Which files were processed
+
+Every run that did something ends with a plain list: when, what, and the file
+with the name of its folder pair in front.
+
+```
+4 file(s) processed:
+      28 Dec 10:20   Downloaded   Media/Phone Uploads/2026/12/IMG_2041.jpg
+      28 Dec 10:21   Uploaded     Documents/Work/2026/report.xlsx
+      28 Dec 10:21   Deleted      Documents/Work/2026/old-draft.pdf
+      28 Dec 10:22   Failed       Documents/Work/2026/export.csv - Failed to copy: 507 Insufficient Storage
+```
+
+`Downloaded` came from the server, `Uploaded` went there. Files that answers
+from the review were carried out for are listed too. Files that were only
+compared are not, nor those of which only the date was corrected, and a run that
+changed nothing has no list. The log names up to 200 files per run; `quiet`
+names none.
+
+The files of all runs are in `/config/media_sync/history.tsv`, whatever the log
+level - for as long as the log is kept (`log_keep_days`), and at most 20,000 of
+them. One line per file, the latest last, separated by tabs: the time in seconds
+since 1970, `uploaded`, `downloaded`, `deleted` or `failed`, the folder pair, the
+path, and the reason for a failure. A file that fails on every run is in there
+once, until something else becomes of it. Over SSH the time is that of the end
+of the transfer, because rsync does not say when it was done with each file, and
+a failed file is named by its whole path.
+
+A run that is stopped in the middle of a transfer does not get to write down
+what that transfer had copied until then.
+
+The [integration](https://github.com/mkerstner/media-sync-integration) shows the
+latest 50 in Home Assistant, from version 1.14.0.
 
 ### What the file lines mean
 
@@ -943,6 +980,9 @@ direction, how many files were new, updated, deleted, re-sent for their
 timestamps alone, or could not be transferred, with a handful of example paths.
 Counts are exact, examples are capped. The integration reads it with the
 **Get changes summary** action, which is worth pairing with a scheduled email.
+
+Which files the runs processed is in `/config/media_sync/history.tsv`, see
+[Which files were processed](#which-files-were-processed).
 
 The full list of what is waiting for a decision is in
 `/config/media_sync/pending.tsv`, and what is known about each item - size,

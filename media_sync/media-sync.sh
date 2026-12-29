@@ -176,6 +176,15 @@ DECISIONS_FILE="${DECISIONS_FILE:-$STATE_DIR/decisions.tsv}"
 # What is known about each item in the review - size, times, and when it was
 # deleted on the server. See build_pending_info.
 PENDING_INFO="${PENDING_INFO:-$STATE_DIR/pending-info.tsv}"
+# Every file the runs have processed, for people to read: one line each, the
+# oldest first, kept for as long as the log. See record_processed.
+HISTORY_TSV="${HISTORY_TSV:-$STATE_DIR/history.tsv}"
+HISTORY_DAYS="${LOG_KEEP_DAYS:-14}"
+case "$HISTORY_DAYS" in ''|*[!0-9]*) HISTORY_DAYS=14 ;; esac
+# A first sync can bring in a whole library, so the days alone do not bound it.
+HISTORY_MAX="${HISTORY_MAX:-20000}"
+# Most of them named at the end of a run in the log.
+PROCESSED_SHOWN="${PROCESSED_SHOWN:-200}"
 # Most items asked about on the server per folder pair and run. The rest are
 # asked about on the runs after.
 MAX_DETAILS_FETCH="${MAX_DETAILS_FETCH:-2000}"
@@ -185,9 +194,12 @@ MAX_GROUPS="${MAX_GROUPS:-40}"
 LOCK_DIR="${LOCK_DIR:-/tmp/media-sync.lock}"
 FILTER_FILE="/tmp/media-sync.filter.$$"
 PENDING_FILE="/tmp/media-sync.pending.$$"
-# What a run moved: "label<tab>verb<tab>path" per item, so the summary can be
-# reported afterwards instead of only appearing in the log as it goes by.
+# What a run moved: "label<tab>verb<tab>path<tab>time" per item, so the summary
+# can be reported afterwards instead of only appearing in the log as it goes by.
 CHANGES_FILE="/tmp/media-sync.changes.$$"
+# The files this run processed, in the format of HISTORY_TSV.
+PROCESSED_FILE="/tmp/media-sync.processed.$$"
+PROCESSED_DONE=0
 # Folders the delete scan could not read. A folder that cannot be listed looks
 # exactly like an empty one, so everything inside it appears to be missing.
 # The scan runs inside a command substitution and so cannot pass a variable
@@ -630,6 +642,8 @@ write_state() {   # $1 = status, $2 = error text (may be empty)
     # previous list is still the best that is known.
     rm -f "$PENDING_TSV" "$PENDING_INFO" 2>/dev/null || true
   fi
+  # Before the result, so whoever sees a run end finds its files listed.
+  [ "$1" = "running" ] || record_processed || true
   [ "$1" = "running" ] && _finished="" || _finished="$(now_iso)"
 
   mkdir -p "$(dirname "$STATE_FILE")"
@@ -656,14 +670,134 @@ die() {
   log "ERROR: $*"
   FINISHED=1
   write_state failed "$*"
+  show_processed
   exit 1
+}
+
+# ---- the files a run processed ---------------------------------------------
+# One line per file that was copied, deleted or failed, tab-separated:
+#
+#   time  action  pair  path  reason
+#
+# time is in seconds since 1970, action one of uploaded, downloaded, deleted
+# and failed, and reason only there for a failure. A file whose content was
+# the same on both sides is not in here, whatever became of its date.
+
+# Files an answer from the review was carried out for. They are not part of
+# what the run reports as moved, which is about syncing.
+note_processed() {   # $1 = action, $2 = pair, $3 = file of paths
+  T="$(date +%s)" A="$1" P="$2" awk -v OFS="$TAB" '
+    { print ENVIRON["T"], ENVIRON["A"], ENVIRON["P"], $0, "" }
+  ' "$3" >> "$PROCESSED_FILE"
+}
+
+record_processed() {
+  # Once per run, and only for one that changes something.
+  [ "$PROCESSED_DONE" -eq 0 ] || return 0
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  case "$MODE" in sync|resolve) ;; *) return 0 ;; esac
+  PROCESSED_DONE=1
+  _pnow="$(date +%s)"
+
+  if [ -s "$CHANGES_FILE" ]; then
+    NOW="$_pnow" awk '
+      BEGIN { FS = OFS = sprintf("%c", 9) }
+      {
+        pair = $1; way = ""
+        if (match(pair, / (push|pull)$/)) {
+          way = substr(pair, RSTART + 1); pair = substr(pair, 1, RSTART - 1)
+        }
+        path = $3; reason = ""
+        if ($2 == "new" || $2 == "updated") act = (way == "pull") ? "downloaded" : "uploaded"
+        else if ($2 == "deleted") act = "deleted"
+        else if ($2 == "failed") {
+          act = "failed"
+          if (match(path, /"[^"]+"/)) {
+            # rsync names the item in quotes, with its whole path: [sender]
+            # send_files failed to open "/media/a.jpg": Permission denied (13)
+            reason = substr(path, RSTART + RLENGTH)
+            tmp = (path ~ /mkstemp "/)
+            path = substr(path, RSTART + 1, RLENGTH - 2)
+            # Under the name it has while it arrives: .a.jpg.x7Yz2Q
+            if (tmp && match(path, "/[.][^/]*$"))
+              path = substr(path, 1, RSTART) substr(path, RSTART + 2, RLENGTH - 9)
+          } else if ((i = index(path, ": ")) > 1) {
+            reason = substr(path, i + 2); path = substr(path, 1, i - 1)
+          }
+          sub(/^[: ]+/, "", reason)
+          if (length(reason) > 200) reason = substr(reason, 1, 200) "..."
+        }
+        else next
+        print ($4 ~ /^[0-9]+$/ ? $4 : ENVIRON["NOW"]), act, pair, path, reason
+      }
+    ' "$CHANGES_FILE" >> "$PROCESSED_FILE"
+  fi
+
+  if [ -s "$PROCESSED_FILE" ]; then
+    # In the order things happened, and without the failures that a later
+    # attempt of the same run made good.
+    sort -s -n -k1,1 "$PROCESSED_FILE" | awk '
+      BEGIN { FS = sprintf("%c", 9) }
+      { k = $3 FS $4; n++; line[n] = $0; key[n] = k; bad[n] = ($2 == "failed")
+        if (bad[n]) { if (k in fail) drop[n] = 1; fail[k] = 1 } else good[k] = 1 }
+      END { for (i = 1; i <= n; i++) if (!(i in drop) && !(bad[i] && (key[i] in good))) print line[i] }
+    ' > "$PROCESSED_FILE.s" && mv "$PROCESSED_FILE.s" "$PROCESSED_FILE"
+  fi
+
+  # Nothing new, and nothing in the list that is too old: leave it alone.
+  _pcut=$(( _pnow - HISTORY_DAYS * 86400 ))
+  if [ ! -s "$PROCESSED_FILE" ]; then
+    [ -s "$HISTORY_TSV" ] || return 0
+    _pold="$(head -n 1 "$HISTORY_TSV" | cut -f1)"
+    case "$_pold" in ''|*[!0-9]*) _pold=0 ;; esac
+    [ "$_pold" -lt "$_pcut" ] || return 0
+  fi
+  # A file that cannot be transferred is tried on every run. It is listed when
+  # it first fails, and not again until something else has become of it.
+  OLD="$HISTORY_TSV" CUT="$_pcut" MAX="$HISTORY_MAX" awk '
+    BEGIN {
+      FS = sprintf("%c", 9)
+      while ((getline l < ENVIRON["OLD"]) > 0) {
+        if (split(l, f, FS) < 4 || f[1] + 0 < ENVIRON["CUT"] + 0) continue
+        line[++n] = l; last[f[3] FS f[4]] = f[2]
+      }
+    }
+    {
+      k = $3 FS $4
+      if ($2 == "failed" && last[k] == "failed") next
+      last[k] = $2; line[++n] = $0
+    }
+    END {
+      i = n - ENVIRON["MAX"] + 1
+      for (i = (i > 1 ? i : 1); i <= n; i++) print line[i]
+    }
+  ' "$PROCESSED_FILE" > "$HISTORY_TSV.new" && mv "$HISTORY_TSV.new" "$HISTORY_TSV"
+}
+
+# The last thing a run says: what became of which file.
+show_processed() {
+  [ "$VERBOSITY" != "quiet" ] || return 0
+  [ -s "$PROCESSED_FILE" ] || return 0
+  _pn="$(wc -l < "$PROCESSED_FILE" | tr -d ' ')"
+  log "$_pn file(s) processed:"
+  head -n "$PROCESSED_SHOWN" "$PROCESSED_FILE" | awk '
+    BEGIN { FS = sprintf("%c", 9) }
+    {
+      act = toupper(substr($2, 1, 1)) substr($2, 2)
+      path = (substr($4, 1, 1) == "/") ? $4 : $3 "/" $4
+      printf "      %s   %-10s   %s%s\n", strftime("%d %b %H:%M", $1), act, path, ($5 == "" ? "" : " - " $5)
+    }
+  '
+  if [ "$_pn" -gt "$PROCESSED_SHOWN" ]; then
+    log "      ... and $(( _pn - PROCESSED_SHOWN )) more, all listed in $HISTORY_TSV"
+  fi
 }
 
 cleanup() {
   [ "$FINISHED" -eq 0 ] && write_state failed "interrupted"
   [ "${LOCK_HELD:-0}" -eq 1 ] && rmdir "$LOCK_DIR" 2>/dev/null
   rm -f "$FILTER_FILE" "$PENDING_FILE" "$RCLONE_CONF" "$UNREADABLE_FILE" \
-        "$CHANGES_FILE" \
+        "$CHANGES_FILE" "$PROCESSED_FILE" "$PROCESSED_FILE.s" \
         "$HOLD_FILE" "$FILTER_FILE.hold" \
         "$PREV_PENDING" "$RETRY_FILE" "$SEEN_FILE" "$GONE_FILE" "$SCAN_FAILED_FILE" \
         "$INFO_FILE" "$SYNCED_BEFORE_FILE" \
@@ -728,6 +862,7 @@ trap cleanup EXIT INT TERM
 mkdir -p "$(dirname "$STATE_FILE")"
 : > "$PENDING_FILE"
 : > "$CHANGES_FILE"
+: > "$PROCESSED_FILE"
 : > "$PREV_PENDING"
 if [ -s "$PENDING_TSV" ]; then
   # Lock files of open documents are not synced any more, so there is nothing
@@ -888,6 +1023,9 @@ RCLONE_NET="--contimeout 30s --timeout 5m --retries 3 --low-level-retries 5"
 # Whether the per-file lines reach the log. They are always *asked* for, since
 # the run summary is counted from them, but at the quieter settings they are
 # counted and dropped rather than printed.
+#
+# The same goes for the totals of rsync and rclone. At summary, rclone's are
+# down to a line every five minutes, so a long transfer does not look stuck.
 SHOW_FILES=0
 if [ "$DRY_RUN" -eq 1 ]; then
   RSYNC_OUT="--dry-run --itemize-changes --stats"
@@ -895,7 +1033,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   SHOW_FILES=1
 else
   case "$VERBOSITY" in
-    quiet)    RSYNC_OUT="--info=stats0 --itemize-changes";    RCLONE_OUT="-v" ;;
+    quiet)    RSYNC_OUT="--info=stats0 --itemize-changes"
+              RCLONE_OUT="-v --stats-log-level DEBUG" ;;
     files)    RSYNC_OUT="-v --itemize-changes --info=stats2"; RCLONE_OUT="-v"
               SHOW_FILES=1 ;;
     changes)  RSYNC_OUT="-v --itemize-changes --info=stats2"; RCLONE_OUT="-v"
@@ -910,7 +1049,8 @@ else
     debug)    RSYNC_OUT="-vv --itemize-changes --info=progress2,stats2"
               RCLONE_OUT="-vv"
               SHOW_FILES=1 ;;
-    *)        RSYNC_OUT="--info=stats2 --itemize-changes";    RCLONE_OUT="-v" ;;
+    *)        RSYNC_OUT="--info=stats0 --itemize-changes"
+              RCLONE_OUT="-v --stats 5m --stats-one-line" ;;
   esac
 fi
 
@@ -1253,6 +1393,22 @@ shell_quote() {
 #
 # Returns non-zero if anything could not be removed, so the caller can leave
 # those items in the review rather than recording them as dealt with.
+# rclone closes every removal with a block of totals, and repeats it as it
+# goes. Unless the log is to have all of that, only how far it is gets through.
+removal_progress() {   # $1 = how many there are to remove
+  awk -v show="${SHOW_FILES:-1}" -v n="$1" '
+    show + 0 == 1 { print; fflush(); next }
+    /^Deleted:/ {
+      if ($2 + 0 > 0 && $2 + 0 < n + 0) { printf "      %d of %d removed so far\n", $2, n; fflush() }
+      next
+    }
+    /^[^ ]+ [^ ]+ NOTICE: *$/ { next }
+    /^(Transferred|Checks|Renamed|Errors|Elapsed time|Checking|Transferring):/ { next }
+    /^ [*] / || /^[ ]*$/ { next }
+    { print; fflush() }
+  '
+}
+
 remove_leftovers() {   # $1 = destination root, $2 = file of paths below it
   _rmroot="$1"; _rmlist="$2"
   [ -s "$_rmlist" ] || return 0
@@ -1297,7 +1453,7 @@ remove_leftovers() {   # $1 = destination root, $2 = file of paths below it
             --checkers "$WEBDAV_PARALLEL" --stats 30s \
             --stats-log-level NOTICE < /dev/null 2>&1
         echo $? > "$_rmrcf"
-      } | humanize
+      } | removal_progress "$_rmn" | humanize
       _rmrc="$(cat "$_rmrcf" 2>/dev/null || echo 1)"
       rm -f "$_rmrcf"
       ;;
@@ -1371,9 +1527,11 @@ humanize() {
     # INFO  : <path>: <what>". Everything it says at that level is per-file
     # chatter as far as a sync log is concerned.
     / INFO +: / {
-      if (!show) next
+      if (!show && $0 !~ / INFO +: +[0-9.]+ [KMGTP]?i?B \/ [0-9.]+ [KMGTP]?i?B, .*, ETA /) next
       line = $0
       sub(/^[^ ]* [^ ]* INFO +: /, "", line)
+      # The line rclone closes with once all is through, or nothing was to do.
+      if (line ~ /^ *[0-9.]+ [KMGTP]?i?B \/ [0-9.]+ [KMGTP]?i?B, (100%|-), /) next
       if (match(line, /^.*: /)) {
         path = substr(line, 1, RLENGTH - 2)
         act  = substr(line, RLENGTH + 1)
@@ -1426,9 +1584,25 @@ humanize() {
 # the run can be summarised afterwards rather than only as it goes past.
 tally() {   # $1 = label, $2 = captured raw transfer output
   [ -s "$2" ] || return 0
-  awk -v label="$1" '
-    BEGIN { TAB = sprintf("%c", 9) }
-    function rec(verb, path) { printf "%s%s%s%s%s\n", label, TAB, verb, TAB, path }
+  # rclone says when it was done with each file, in local time. rsync does not,
+  # and what makes no sense is not believed either: then it is now.
+  NOW="$(date +%s)" SINCE="$RUN_EPOCH" ZONE="$(date +%z)" awk -v label="$1" "$AWK_EPOCH"'
+    BEGIN {
+      TAB = sprintf("%c", 9); now = ENVIRON["NOW"] + 0
+      z = ENVIRON["ZONE"]
+      off = (substr(z, 2, 2) * 60 + substr(z, 4, 2)) * 60
+      if (substr(z, 1, 1) == "-") off = -off
+    }
+    function when(   t) {
+      if ($3 != "INFO") return now
+      t = epoch($1, $2)
+      if (t == "") return now
+      t -= off
+      return (t < ENVIRON["SINCE"] - 1 || t > now) ? now : t
+    }
+    function rec(verb, path) {
+      printf "%s%s%s%s%s%s%d\n", label, TAB, verb, TAB, path, TAB, when()
+    }
 
     substr($0, 1, 10) == "*deleting " { rec("deleted", substr($0, 13)); next }
 
@@ -1812,13 +1986,14 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
       _failed="$(wc -l < "$_errs" | tr -d ' ')"
       # Record them with the rest of what the run did, so the summary can say
       # what did not go as well as what did.
-      awk -v label="$label" '
+      awk -v label="$label" -v now="$(date +%s)" '
         BEGIN { TAB = sprintf("%c", 9) }
         {
           line = $0
           sub(/^[^ ]* [^ ]* ERROR *: /, "", line)
           sub(/^rsync: /, "", line)
-          printf "%s%sfailed%s%s\n", label, TAB, TAB, line
+          gsub(TAB, " ", line)
+          printf "%s%sfailed%s%s%s%s\n", label, TAB, TAB, line, TAB, now
         }
       ' "$_errs" >> "$CHANGES_FILE"
       # Remember which items they were, so the next run tries them again
@@ -2059,7 +2234,7 @@ copy_new_by_name() {   # $1 = pair name, $2 = remote, $3 = local path
     L="$_held" awk -F "$TAB" '$1 == ENVIRON["L"] && $2 !~ "/$" { print $2 }' "$ADDED_FILE" > "$_cn"
     [ -s "$_cn" ] || continue
     if transport_copy_files "$_from" "$_onto" "$_cn" > "$_cn.out"; then
-      awk -v l="$1 $_way" -v OFS="$TAB" '{ print l, "new", $0 }' "$_cn" >> "$CHANGES_FILE"
+      awk -v l="$1 $_way" -v t="$(date +%s)" -v OFS="$TAB" '{ print l, "new", $0, t }' "$_cn" >> "$CHANGES_FILE"
       log "[$1 $_way] $(wc -l < "$_cn" | tr -d ' ') new"
     else
       RUN_HAD_ERRORS=1
@@ -3197,8 +3372,8 @@ resolve_decisions() {
     _remote="$(printf '%s' "$_pp" | cut -f1)"
     _local="$(printf '%s' "$_pp" | cut -f2)"
     case "$_dir" in
-      pull) _holder="$_local";  _other="$_remote" ;;
-      push) _holder="$_remote"; _other="$_local" ;;
+      pull) _holder="$_local";  _other="$_remote"; _kept=uploaded ;;
+      push) _holder="$_remote"; _other="$_local";  _kept=downloaded ;;
       *)    log "[$label] unrecognised direction - skipped"
             { select_paths "$label" keep; select_paths "$label" delete; } | wc -l >> "$_left"
             continue ;;
@@ -3216,14 +3391,22 @@ resolve_decisions() {
       log "[$label] keeping $_n item(s) - copying to the other side"
       if [ "$DRY_RUN" -eq 1 ]; then
         log "[$label] dry run - nothing copied"
-      elif transport_copy_files "$_holder" "$_other" "$_keep" | humanize; then
-        awk -v l="$label" 'BEGIN{T=sprintf("%c",9)} {print l T $0}' "$_keep" >> "$_acted"
       else
-        log "[$label] could not copy the kept items"
-        echo "$_n" >> "$_left"
+        # The pipeline ends with the status of humanize, which always works,
+        # so the one that counts goes through a file. Items that had not been
+        # copied used to be taken off the review for want of that.
+        { transport_copy_files "$_holder" "$_other" "$_keep" && _krc=0 || _krc=$?
+          echo "$_krc" > "$_keep.rc"; } | humanize
+        if [ "$(cat "$_keep.rc" 2>/dev/null || echo 1)" -eq 0 ]; then
+          awk -v l="$label" 'BEGIN{T=sprintf("%c",9)} {print l T $0}' "$_keep" >> "$_acted"
+          note_processed "$_kept" "$_name" "$_keep"
+        else
+          log "[$label] could not copy the kept items - these stay in the review and can be tried again"
+          echo "$_n" >> "$_left"
+        fi
       fi
     fi
-    rm -f "$_keep"
+    rm -f "$_keep" "$_keep.rc"
 
     # --- delete: only what is still genuinely missing on the other side -----
     _del="/tmp/media-sync.del.$$"
@@ -3254,6 +3437,7 @@ resolve_decisions() {
       elif remove_leftovers "$_holder" "$_go"; then
         awk -v l="$label" 'BEGIN { T = sprintf("%c", 9) } { print l T $0 }' \
           "$_go" >> "$_acted"
+        note_processed deleted "$_name" "$_go"
       else
         log "[$label] these stay in the review and can be tried again"
         wc -l < "$_go" >> "$_left"
@@ -3595,6 +3779,7 @@ if [ "$RESOLVE" -eq 1 ]; then
       log "Review decisions applied - nothing needed doing"
     fi
   fi
+  show_processed
   exit 0
 fi
 
@@ -3783,3 +3968,4 @@ case "$MODE" in
 esac
 
 summarise_pending
+show_processed

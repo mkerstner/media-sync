@@ -148,10 +148,11 @@ configuration:
       sync_log_verbosity:
         name: Sync logging
         description: >-
-          How much the sync writes while it runs. Summary gives totals only,
-          files lists what moved, changes also says what was different about
-          each file, and progress adds a live percentage. The higher settings
-          fill the log faster.
+          How much the sync writes while it runs. Summary lists the files it
+          processed at the end, files names each one as it moves and adds
+          totals, changes also says what was different about each file, and
+          progress adds a live percentage. The higher settings fill the log
+          faster.
       webdav_parallel:
         name: Parallel WebDAV requests
         description: >-
@@ -193,6 +194,7 @@ configuration:
       log_keep_days:
         name: Keep log entries for
         description: >-
-          How many days of activity to keep in the shared log. Older entries
-          are removed each time the app starts. The log also has a size limit
-          of its own, so one very noisy run cannot fill your backups.
+          How many days of activity to keep in the shared log, and in the
+          list of processed files. Older entries are removed each time the app
+          starts. The log also has a size limit of its own, so one very noisy
+          run cannot fill your backups.
