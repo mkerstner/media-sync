@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.9.3
+
+- **The firewall rule in the README and documentation was incomplete.** It let
+  rclone's folder listings through, but not the request that corrects the date
+  of a file, so such a file failed with `403 Forbidden` on every run. If you use
+  the rule, replace its first line with the new one.
+- **A date that cannot be set no longer fails the run** over WebDAV. That is
+  only tried when the content is the same on both sides, so nothing is missing.
+  The log names the files and the reason, and the folder pair is skipped again
+  while nothing changes.
+- **The log no longer calls files "(gone)" that are there.** Items waiting for a
+  decision, and items tried again, were labelled that way.
+- The state file lists what could not be transferred by name, for the summary
+  of the integration from 1.13.1.
+
 ## 2.9.2
 
 - **Lock files of open documents are no longer synced**: `.~lock.<name>#` from

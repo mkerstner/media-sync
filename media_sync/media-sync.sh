@@ -431,6 +431,7 @@ changes_json() {
       if (!(lab in seenlab)) { seenlab[lab] = 1; order[++nl] = lab }
       n[lab, verb]++
       if (ex[lab] < EX && path != "") { ex[lab]++; sample[lab, ex[lab]] = path }
+      if (verb == "failed" && fx[lab] < EX && path != "") { fx[lab]++; broken[lab, fx[lab]] = path }
     }
 
     END {
@@ -459,6 +460,12 @@ changes_json() {
         for (j = 1; j <= ex[lab]; j++) {
           if (j > 1) o = o ","
           o = o q(sample[lab, j])
+        }
+        # What did not go, each as "path: reason".
+        o = o "]," q("failed_examples") ":["
+        for (j = 1; j <= fx[lab]; j++) {
+          if (j > 1) o = o ","
+          o = o q(broken[lab, j])
         }
         o = o "]}"
         if (out != "") out = out ","
@@ -1727,11 +1734,20 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
   # root it could not list or reach. Those name no item - counting them as
   # items turned one refused listing into "6 item(s) could not be
   # transferred". They go to $_ops, the items to $_errs.
+  #
+  # A date that could not be set goes to $_dates. rclone only tries that once
+  # it has found the content to be the same on both sides.
+  _dates="/tmp/media-sync.dates.$$"
   : > "$_ops"
-  OPS="$_ops" ROOT="^[A-Za-z0-9]+ root '" awk '
+  : > "$_dates"
+  OPS="$_ops" DATES="$_dates" ROOT="^[A-Za-z0-9]+ root '" awk '
     {
       line = $0
       if (!sub(/^[^ ]* [^ ]* ERROR *: /, "", line)) { if (!seen[$0]++) print; next }
+      if (line ~ /: Failed to set modification time: /) {
+        if (!seen[line]++) print line > ENVIRON["DATES"]
+        next
+      }
       if (line ~ /^Attempt [0-9]+\/[0-9]+ / \
           || line ~ /root directory/ \
           || line ~ ENVIRON["ROOT"] \
@@ -1764,6 +1780,25 @@ transfer_one_way() {   # $1 = label, $2 = source, $3 = destination, $4 = deletes
     fi
   fi
   rm -f "$_rsync_out"
+
+  # A date that could not be set leaves nothing unsynced. Counting it as a
+  # failure had the same file looked at, and reported, on every run for as
+  # long as the server refused. It does not count when it is all that went
+  # wrong - which takes the last attempt to have had no more errors than that.
+  if [ "$_status" -ne 0 ] && [ -s "$_dates" ]; then
+    _nd="$(wc -l < "$_dates" | tr -d ' ')"
+    log "[$label] the date of $_nd file(s) could not be set - their content is the same on both sides, so nothing is missing:"
+    head -n 10 "$_dates" | sed 's/: Failed to set modification time: / - /; s/^/      /'
+    [ "$_nd" -gt 10 ] && log "      ... and $(( _nd - 10 )) more"
+    if [ "$PROTOCOL" = "webdav" ] && grep -q '403 Forbidden' "$_dates"; then
+      log "[$label] a 403 here usually comes from a web application firewall in front of the server - see \"Advanced setup\" in the README"
+    fi
+    _nl="$(sed -n 's#^Attempt [0-9]*/[0-9]* failed with \([0-9]*\) error.*#\1#p' "$_ops" | tail -n 1)"
+    if [ ! -s "$_errs" ] && ! grep -vq '^Attempt [0-9]' "$_ops" && [ "${_nl:-0}" -le "$_nd" ]; then
+      _status=0
+    fi
+  fi
+  rm -f "$_dates"
 
   if [ "$_status" -eq 0 ]; then TRANSFER_OK=1; fi
   if [ "$_status" -ne 0 ]; then
@@ -3023,7 +3058,13 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
     cp "$_ent.cover" "$AREA_FILE"
     AREA_ALL=0
     if [ -s "$_ent.cover" ]; then
-      sort -t "$TAB" -k2 "$_ent.cover" | awk -F "$TAB" '
+      # Only a folder the server no longer has is called gone. Items looked at
+      # one by one are also here for waiting in the review, or for not having
+      # gone through last time.
+      sort -t "$TAB" -k2 "$_ent.cover" | GONE="$GONE_FILE" awk -F "$TAB" '
+        BEGIN {
+          while ((getline l < ENVIRON["GONE"]) > 0) { sub("/$", "", l); gone[l] = 1 }
+        }
         { n++; K[n] = $1; P[n] = $2 }
         END {
           shown = 0; more = 0
@@ -3035,7 +3076,7 @@ narrow_pair() {   # $1 = pair name, $2 = remote path, $3 = local path
             if (shown == 5) { more++; continue }
             s = P[i]
             if (K[i] == "F") s = s " (only the files directly in it)"
-            else if (K[i] == "E") s = s " (gone)"
+            else if (K[i] == "E" && (P[i] in gone)) s = s " (gone)"
             out = out (out == "" ? "" : ", ") s
             shown++
           }

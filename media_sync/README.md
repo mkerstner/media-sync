@@ -50,17 +50,18 @@ Setup and settings are on the **Documentation** tab.
 
 If Nextcloud sits behind ModSecurity with the OWASP Core Rule Set, the sync
 fails with a bare `403 Forbidden` while Nextcloud's own apps keep working, and
-Nextcloud's log shows nothing. rclone asks for each folder listing with a small
-XML body but no `Content-Type` header, which the Core Rule Set refuses - in
-version 4.30 with rule 920340. This exclusion lifts that one check for exactly
-those requests, and has the body read as XML so it is still inspected:
+Nextcloud's log shows nothing. rclone asks for each folder listing, and sets
+the date of a file, with a small XML body but no `Content-Type` header, which
+the Core Rule Set refuses - in version 4.30 with rule 920340. This exclusion
+lifts that one check for exactly those requests, and has the body read as XML so
+it is still inspected:
 
 ```
-# Media Sync: rclone lists Nextcloud folders with an XML PROPFIND body but no
-# Content-Type header, which CRS rule 920340 refuses. For exactly those
-# requests, skip 920340 and have the body parsed as XML instead, so the WAF
-# still inspects it.
-SecRule REQUEST_METHOD "@streq PROPFIND" \
+# Media Sync: rclone lists Nextcloud folders (PROPFIND) and corrects the date
+# of a file (PROPPATCH) with an XML body but no Content-Type header, which CRS
+# rule 920340 refuses. For exactly those requests, skip 920340 and have the
+# body parsed as XML instead, so the WAF still inspects it.
+SecRule REQUEST_METHOD "@rx ^PROP(?:FIND|PATCH)$" \
     "id:10002,\
     phase:1,\
     pass,\
@@ -83,7 +84,10 @@ SecRule REQUEST_METHOD "@streq PROPFIND" \
   it an id that is free on your server.
 - Check the firewall's log for the id it names. Other versions of the Core
   Rule Set may use a different rule for the same check, such as 920341.
-- Only folder listings, and only rclone's, are affected. Every other request
-  is checked as before, and requests that do send a `Content-Type` never match.
+- Only folder listings and date changes, and only rclone's, are affected. Every
+  other request is checked as before, and requests that do send a
+  `Content-Type` never match.
+- **Added this rule before 2.9.3?** It covered listings only. Replace its first
+  line, `SecRule REQUEST_METHOD ...`, with the one above.
 
 The documentation shows how to confirm that the firewall is the cause.

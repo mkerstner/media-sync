@@ -273,6 +273,18 @@ Do not start renaming files over this. Nextcloud's own clients read these
 names without trouble, so the names are not the problem, and normalising them
 in bulk is a large change made on a guess.
 
+**When only a date cannot be set**, the run is not reported as failed. Over
+WebDAV the date is corrected on its own once the content has turned out to be
+the same on both sides, so nothing is missing. The log names the files:
+
+```
+[Documents push] the date of 1 file(s) could not be set - their content is the same on both sides, so nothing is missing:
+      Work/export.csv - couldn't set modified time: 403 Forbidden
+```
+
+With `403 Forbidden` as the reason, it is usually a web application firewall in
+front of the server; the next section has a rule for it.
+
 ### When the server will not list a pair at all
 
 Sometimes the server answers the very first request for a pair with a refusal,
@@ -317,15 +329,15 @@ Its log names the rule - with Core Rule Set 4.30 it is 920340, "Content-Type
 header missing from request with non-zero Content-Length".
 
 Rather than switching that rule off for the whole site, lift it for rclone's
-folder listings only, and have their body read as XML so it is still
-inspected:
+folder listings and date changes only, and have their body read as XML so it is
+still inspected:
 
 ```
-# Media Sync: rclone lists Nextcloud folders with an XML PROPFIND body but no
-# Content-Type header, which CRS rule 920340 refuses. For exactly those
-# requests, skip 920340 and have the body parsed as XML instead, so the WAF
-# still inspects it.
-SecRule REQUEST_METHOD "@streq PROPFIND" \
+# Media Sync: rclone lists Nextcloud folders (PROPFIND) and corrects the date
+# of a file (PROPPATCH) with an XML body but no Content-Type header, which CRS
+# rule 920340 refuses. For exactly those requests, skip 920340 and have the
+# body parsed as XML instead, so the WAF still inspects it.
+SecRule REQUEST_METHOD "@rx ^PROP(?:FIND|PATCH)$" \
     "id:10002,\
     phase:1,\
     pass,\
@@ -348,6 +360,8 @@ SecRule REQUEST_METHOD "@streq PROPFIND" \
   it an id that is free on your server. Loaded after it, the removal comes
   too late and the request is still refused.
 - If the log names a different rule, put that id in the last line.
+- Until 2.9.3 the rule given here covered folder listings only. Replace its
+  first line, `SecRule REQUEST_METHOD ...`, with the one above.
 
 To check it, repeat the first command with `-A "rclone/v1.73.1"` added: it
 should now get `207`, while the same command without it still gets `403`.
